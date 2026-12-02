@@ -5,6 +5,7 @@ import datetime as dt
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import shutil
 import socket
 import struct
@@ -34,9 +35,14 @@ def event(uid, start, title, *more):
 class Fixtures(BaseHTTPRequestHandler):
     files = {
         "/news": """<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0"><channel><title>Тестовая лента</title>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>Тестовая лента</title>
 <item><title>Новость AmityLink</title><guid>amity-rss-1</guid>
-<pubDate>Tue, 01 Dec 2026 12:00:00 GMT</pubDate></item></channel></rss>""",
+<description><![CDATA[<p>Подробности тестовой новости AmityLink.</p>]]></description>
+<pubDate>Tue, 01 Dec 2026 12:00:00 GMT</pubDate></item>
+<item><title>Вторая новость AmityLink</title><guid>amity-rss-2</guid>
+<description>Краткое описание.</description>
+<content:encoded><![CDATA[<p>Полный текст второй новости AmityLink.</p>]]></content:encoded>
+<pubDate>Mon, 30 Nov 2026 12:00:00 GMT</pubDate></item></channel></rss>""",
         "/calendar-a.ics": calendar(
             event("series@amity", "20261201", "Серия", "RRULE:FREQ=DAILY;COUNT=7",
                   "EXDATE;VALUE=DATE:20261203"),
@@ -139,7 +145,7 @@ def test_feature_stream(reader):
         remaining = deadline - time.monotonic()
         assert remaining > 0, pending
         line = reader.read_line(remaining)
-        assert not line.startswith("FILES|"), line
+        assert not line.startswith(("FILES|", "DETAILS|", "NEWS_REF|")), line
         if line.startswith("WX|"):
             pending.discard("weather")
         elif line.startswith("PLAYBACK|"):
@@ -155,6 +161,44 @@ def test_feature_stream(reader):
             if fixture_seen:
                 pending.discard("news")
             in_batch = False
+
+
+def test_details(sock, reader):
+    reader.read_until(lambda line: line == "DETAILS|1", 6)
+    reference = reader.read_until(lambda line: line.startswith("NEWS_REF|0|"), 10)
+    news_id = reference.split("|", 2)[2]
+    assert re.fullmatch(r"[0-9a-f]{32}", news_id), reference
+    full_reference = reader.read_until(lambda line: line.startswith("NEWS_REF|1|"), 6)
+    full_id = full_reference.split("|", 2)[2]
+    assert re.fullmatch(r"[0-9a-f]{32}", full_id) and full_id != news_id, full_reference
+
+    send(sock, f"NEWS_OPEN|{news_id}|0")
+    news_header = reader.read_until(lambda line: line.startswith(f"NEWS_TEXT_BEGIN|{news_id}|0|"), 6)
+    assert news_header.split("|")[3:] == ["1", "summary"], news_header
+    news_lines = []
+    reader.read_until(lambda line: line == "NEWS_TEXT_END", 6, news_lines)
+    assert "NEWS_TEXT_LINE|Подробности тестовой новости AmityLink." in news_lines, news_lines
+
+    send(sock, f"NEWS_OPEN|{full_id}|0")
+    assert reader.read_until(lambda line: line.startswith(f"NEWS_TEXT_BEGIN|{full_id}|0|"), 6) == (
+        f"NEWS_TEXT_BEGIN|{full_id}|0|1|full"
+    )
+    full_lines = []
+    reader.read_until(lambda line: line == "NEWS_TEXT_END", 6, full_lines)
+    assert "NEWS_TEXT_LINE|Полный текст второй новости AmityLink." in full_lines, full_lines
+
+    send(sock, "WX_DETAIL_REQ")
+    assert reader.read_until(lambda line: line.startswith("WX_DETAIL_BEGIN|"), 6) == "WX_DETAIL_BEGIN|0"
+    reader.read_until(lambda line: line == "WX_DETAIL_END", 6)
+
+    send(sock, "ALARM_SET|2460|1")
+    assert reader.read_until(lambda line: line.startswith("ALARM_SET_ACK|"), 6) == "ALARM_SET_ACK|error"
+    send(sock, "ALARM_SET|0715|1")
+    alarm_lines = []
+    assert reader.read_until(lambda line: line.startswith("ALARM_SET_ACK|"), 6, alarm_lines) == "ALARM_SET_ACK|ok"
+    if not any(line.startswith("ALARM|") and "|0715|" in line for line in alarm_lines):
+        reader.read_until(lambda line: line.startswith("ALARM|") and "|0715|" in line, 6)
+    print("OK: клиент 105 получает текст новости, ответ на прогноз и настройку будильника")
 
 
 def test_host(exe, work, fixtures):
@@ -196,7 +240,14 @@ def test_host(exe, work, fixtures):
             files, reader = connect(port, version)
             with files:
                 reader.read_until(lambda line: line == "FILES|1", 6)
-        print("OK: FILES|1 у клиентов 103 и 104")
+                before_pong = []
+                send(files, "PING|105|0")
+                reader.read_until(lambda line: line.startswith("PONG|105|"), 6, before_pong)
+                assert not any(line.startswith(("DETAILS|", "NEWS_REF|")) for line in before_pong), before_pong
+        print("OK: FILES|1 у клиентов 103 и 104 без расширений 105")
+        details, reader = connect(port, 105)
+        with details:
+            test_details(details, reader)
     except Exception:
         print(host.tail(55))
         raise

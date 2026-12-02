@@ -982,6 +982,205 @@ static void DrawNotesPage(AmityState *s, int x, int y, int w, int h)
     TextCenter(x, w, y + h - 28, LS(S_NOTES_HINT, S_NOTES_HINT_EN), C_GREY_TXT, fSmall);
 }
 
+/* ---------- детальные страницы (хост v105) ---------- */
+
+/* Текст по реальному коду WMO (метеорологический стандарт): 0 — ясно,
+   1 — преимущественно ясно, 2 — переменная облачность, 3 — пасмурно,
+   45/48 — туман, 51..57 — морось, 61..67 — дождь, 71..77 — снег,
+   80..86 — ливни/снежные заряды, 95/96/99 — гроза.  Вне таблицы — прочерк. */
+static const char *WmoText(int wmo)
+{
+    if (wmo == 0) return LS(S_WMO_CLEAR, S_WMO_CLEAR_EN);
+    if (wmo == 1) return LS(S_WMO_MOSTLY, S_WMO_MOSTLY_EN);
+    if (wmo == 2) return LS(S_WMO_PARTLY, S_WMO_PARTLY_EN);
+    if (wmo == 3) return LS(S_WMO_OVERCAST, S_WMO_OVERCAST_EN);
+    if (wmo == 45 || wmo == 48) return LS(S_WMO_FOG, S_WMO_FOG_EN);
+    if (wmo >= 51 && wmo <= 57) return LS(S_WMO_DRIZZLE, S_WMO_DRIZZLE_EN);
+    if (wmo >= 61 && wmo <= 67) return LS(S_WMO_RAIN, S_WMO_RAIN_EN);
+    if (wmo >= 71 && wmo <= 77) return LS(S_WMO_SNOW, S_WMO_SNOW_EN);
+    if (wmo >= 80 && wmo <= 86) return LS(S_WMO_SHOWERS, S_WMO_SHOWERS_EN);
+    if (wmo == 95 || wmo == 96 || wmo == 99)
+        return LS(S_WMO_THUNDER, S_WMO_THUNDER_EN);
+    return "-";
+}
+
+/* Прогноз по часам: два дня (сегодня/завтра) x 4 слота (0/6/12/18 ч).
+   Тап по карточке погоды на главной; назад — кнопкой внизу справа. */
+static void DrawWxPage(AmityState *s, int x, int y, int w, int h)
+{
+    int day, col;
+    char buf[48];
+    Panel(x, y, w, h);
+    HeaderBar(x + 2, y + 2, w - 4, 20);
+    Blit(AMITY_IMG_SUN, x + 6, y + 4);
+    Text(x + 26, y + 4, LS(S_WX_FORECAST, S_WX_FORECAST_EN), C_WHITE, fBold);
+
+    for (day = 0; day < 2; day++) {
+        int dy = y + 30 + day * 98;
+        Text(x + 10, dy, day == 0 ? LS(S_WX_TODAY, S_WX_TODAY_EN)
+                                   : LS(S_WX_TOMORROW, S_WX_TOMORROW_EN),
+             C_WEEK_TEXT, fBold);
+        for (col = 0; col < 4; col++) {
+            int slotW = (w - 24 - 3 * 4) / 4;
+            int cx = x + 12 + col * (slotW + 4);
+            int cy = dy + 20;
+            Panel(cx, cy, slotW, 62);
+            if (s->wxDetailValid) {
+                int idx = day * 4 + col;
+                const AmityWxSlot *sl = &s->wxSlots[idx];
+                if (sl->valid) {
+                    sprintf(buf, "%02d:00", sl->hour);
+                    Text(cx + 6, cy + 4, buf, C_BLACK, fSmall);
+                    sprintf(buf, "%+d\xb0", sl->tempC);
+                    Text(cx + 6, cy + 18, buf, C_INK, fBold);
+                    TextClip(cx + 6, cy + 40, slotW - 12, WmoText(sl->wmo),
+                             C_GREY_TXT, fTiny);
+                } else {
+                    Text(cx + 6, cy + 24, "-", C_GREY_TXT, fBold);
+                }
+            } else {
+                Text(cx + 6, cy + 24, s->wxDetailLoading ? LS(S_LOADING, S_LOADING_EN)
+                                                         : "-", C_GREY_TXT, fBold);
+            }
+        }
+    }
+
+    /* кнопка «Назад» внизу справа, как на страницах заметок и файлов */
+    Panel(x + w - 120, y + h - 36, 108, 28);
+    TextCenter(x + w - 120, 108, y + h - 32, LS(S_NOTES_BACK, S_NOTES_BACK_EN),
+               C_BLACK, fBold);
+}
+
+/* Чтение новости по страницам: NEWS_OPEN -> NEWS_TEXT_BEGIN/LINE/END.
+   Слева внизу «Назад», справа «<» «>» и счётчик страниц. */
+static void DrawNewsReaderPage(AmityState *s, int x, int y, int w, int h)
+{
+    int i;
+    char buf[48];
+    int hasText = (s->newsReaderPages > 0);
+    Panel(x, y, w, h);
+    HeaderBar(x + 2, y + 2, w - 4, 20);
+    Blit(AMITY_IMG_NEWS, x + 6, y + 4);
+    Text(x + 26, y + 4, LS(S_NEWS_READER, S_NEWS_READER_EN), C_WHITE, fBold);
+
+    /* заголовок новости: копия с момента открытия, чтобы обновлённая лента
+       (NEWS_END) не подменила статью под читателем */
+    {
+        const char *title = s->newsReaderTitle[0]
+            ? s->newsReaderTitle
+            : (s->newsReaderRow >= 0 && s->newsReaderRow < s->newsCount
+               ? s->news[s->newsReaderRow].title : "");
+        if (title[0])
+            TextClip(x + 10, y + 26, w - 20, title, C_BLACK, fBold);
+    }
+
+    /* подпись вида текста и номер страницы */
+    if (hasText) {
+        const char *kind = (s->newsReaderKind == 2) ? LS(S_NEWS_FULL, S_NEWS_FULL_EN)
+                         : (s->newsReaderKind == 1) ? LS(S_NEWS_SUMMARY, S_NEWS_SUMMARY_EN)
+                         : LS(S_NEWS_NONE, S_NEWS_NONE_EN);
+        sprintf(buf, "%s  %d/%d", kind, s->newsReaderPage, s->newsReaderPages);
+        TextClip(x + 10, y + 44, w - 20, buf, C_GREY_TXT, fTiny);
+    } else if (s->newsReaderLoading) {
+        TextClip(x + 10, y + 44, w - 20, LS(S_LOADING, S_LOADING_EN), C_GREY_TXT, fTiny);
+    } else {
+        TextClip(x + 10, y + 44, w - 20, LS(S_NEWS_UNAVAILABLE, S_NEWS_UNAVAILABLE_EN),
+                 C_GREY_TXT, fTiny);
+    }
+
+    /* текст: до 12 строк по 76 символов */
+    if (hasText) {
+        for (i = 0; i < s->newsReaderCount && i < AMITY_MAX_NEWS_TEXT; i++)
+            TextClip(x + 10, y + 62 + i * 16, w - 20, s->newsReaderLines[i],
+                     C_BLACK, fSmall);
+    } else {
+        TextCenter(x, w, y + h / 2, s->newsReaderLoading ? LS(S_LOADING, S_LOADING_EN)
+                                                         : LS(S_NEWS_UNAVAILABLE, S_NEWS_UNAVAILABLE_EN),
+                   C_GREY_TXT, fBold);
+    }
+
+    /* кнопки: «Назад» слева, «<» «>» справа */
+    Panel(x + 8, y + h - 36, 108, 28);
+    TextCenter(x + 8, 108, y + h - 32, LS(S_NOTES_BACK, S_NOTES_BACK_EN), C_BLACK, fBold);
+    CtrlButton(x + w - 136, y + h - 36, 56, 28, hasText && s->newsReaderPage > 1);
+    TextCenter(x + w - 136, 56, y + h - 32, "<", C_BLACK, fBold);
+    CtrlButton(x + w - 72, y + h - 36, 56, 28,
+               hasText && s->newsReaderPage < s->newsReaderPages);
+    TextCenter(x + w - 72, 56, y + h - 32, ">", C_BLACK, fBold);
+}
+
+/* Редактор будильника: правка живёт в alarmEdit*, применяется по «Сохранить»
+   (escrow), ALARM_SET уходит хосту при DETAILS|1.  Слева от времени столбец
+   часов, справа — минут, под временем тумблер вкл/выкл и статус синхронизации,
+   внизу «Отмена» и «Сохранить». */
+static void DrawAlarmEditPage(AmityState *s, int x, int y, int w, int h)
+{
+    char buf[48];
+    const char *state = 0;
+    COLORREF stateCol = C_GREY_TXT;
+    Panel(x, y, w, h);
+    HeaderBar(x + 2, y + 2, w - 4, 20);
+    Blit(AMITY_IMG_ALARM, x + 6, y + 4);
+    Text(x + 26, y + 4, LS(S_ALARM, S_ALARM_EN), C_WHITE, fBold);
+
+    /* время крупно по центру */
+    FmtTime(buf, s->alarmEditHour, s->alarmEditMin);
+    TextCenter(x, w, y + 36, buf, C_INK, fBig);
+
+    /* слева: часы, справа: минуты; кнопки 56px с понятными короткими
+       подписями (русский «Ч +»/«Ч -» и «Мин +»/«Мин -», English H/M) */
+    Panel(x + 120, y + 36, 56, 28);
+    TextCenter(x + 120, 56, y + 42, LS(S_ALARM_H_PLUS, S_ALARM_H_PLUS_EN),
+               C_BLACK, fBold);
+    Panel(x + 120, y + 72, 56, 28);
+    TextCenter(x + 120, 56, y + 78, LS(S_ALARM_H_MINUS, S_ALARM_H_MINUS_EN),
+               C_BLACK, fBold);
+    Panel(x + w - 176, y + 36, 56, 28);
+    TextCenter(x + w - 176, 56, y + 42, LS(S_ALARM_M_PLUS, S_ALARM_M_PLUS_EN),
+               C_BLACK, fBold);
+    Panel(x + w - 176, y + 72, 56, 28);
+    TextCenter(x + w - 176, 56, y + 78, LS(S_ALARM_M_MINUS, S_ALARM_M_MINUS_EN),
+               C_BLACK, fBold);
+
+    /* тумблер вкл/выкл */
+    if (s->alarmEditEnabled)
+        Sunken(x + 240, y + 104, 144, 30);
+    else
+        Panel(x + 240, y + 104, 144, 30);
+    TextCenter(x + 240, 144, y + 111,
+               s->alarmEditEnabled ? LS(S_ALARM_ENABLED, S_ALARM_ENABLED_EN)
+                                   : LS(S_ALARM_DISABLED, S_ALARM_DISABLED_EN),
+               C_BLACK, fBold);
+
+    /* статус синхронизации */
+    if (s->alarmSyncState == 2) {
+        state = LS(S_ALARM_SYNCING, S_ALARM_SYNCING_EN);
+        stateCol = C_AMBER;
+    } else if (s->alarmSyncState == 0) {
+        state = LS(S_ALARM_SYNC_OK, S_ALARM_SYNC_OK_EN);
+        stateCol = C_GREEN;
+    } else if (s->alarmSyncState == 1) {
+        state = LS(S_ALARM_SYNC_ERROR, S_ALARM_SYNC_ERROR_EN);
+        stateCol = C_RED;
+    } else if (s->alarmEditActive) {
+        state = LS(S_ALARM_LOCAL, S_ALARM_LOCAL_EN);
+        stateCol = C_GREY_TXT;
+    }
+    if (state) TextClip(x + 12, y + 112, w - 24, state, stateCol, fSmall);
+
+    /* подсказка про ввод цифрами */
+    TextClip(x + 12, y + h - 64, w - 24, LS(S_ALARM_EDIT_HINT, S_ALARM_EDIT_HINT_EN),
+             C_GREY_TXT, fTiny);
+
+    /* внизу: «Отмена» и «Сохранить» */
+    Panel(x + 16, y + h - 36, 140, 28);
+    TextCenter(x + 16, 140, y + h - 32, LS(S_ALARM_CANCEL, S_ALARM_CANCEL_EN),
+               C_BLACK, fBold);
+    Panel(x + w - 156, y + h - 36, 140, 28);
+    TextCenter(x + w - 156, 140, y + h - 32, LS(S_ALARM_SAVE, S_ALARM_SAVE_EN),
+               C_BLACK, fBold);
+}
+
 static void DrawSystemPage(AmityState *s, int x, int y, int w, int h)
 {
     char buf[160];
@@ -1407,6 +1606,13 @@ typedef struct {
     RECT langBtn, themeBtn;         /* язык и тема (Система) */
     RECT filesAccept, filesDecline, filesCancel, filesRetry, filesUpload;
     RECT filesInstall, filesRollback, filesBack;
+    /* детальные страницы (хост v105) */
+    RECT wxCard, clockCard;         /* карточки главной: вход в прогноз и редактор */
+    RECT newsRow[6];                /* строки ленты: вход в чтение новости */
+    RECT wxDetailBack;              /* назад с прогноза по часам */
+    RECT newsReaderBack, newsReaderPrev, newsReaderNext;
+    RECT alarmEditHPlus, alarmEditHMinus, alarmEditMPlus, alarmEditMMinus;
+    RECT alarmEditToggle, alarmEditBack, alarmEditSave;
 } AmityLayout;
 
 static void Layout(AmityState *s, AmityLayout *l)
@@ -1487,6 +1693,28 @@ static void Layout(AmityState *s, AmityLayout *l)
     SetRect(&l->filesInstall, 196, 330, 316, 360);
     SetRect(&l->filesRollback, 16, 366, 156, 392);
     SetRect(&l->filesBack,    548, 366, 620, 392);
+
+    /* вход в детальные страницы (хост v105): карточка погоды и карточка
+       часов на главной, строки ленты на странице новостей */
+    SetRect(&l->wxCard, 332, 92, 632, 200);
+    SetRect(&l->clockCard, 8, 92, 328, 200);
+    for (i = 0; i < 6; i++)
+        SetRect(&l->newsRow[i], 16, 122 + i * 44, 624, 162 + i * 44);
+
+    /* детальные страницы (хост v105): страница тела (8,92,624,328), кнопки
+       внизу страницы как на «Файлах».  Редактор будильника: столбцы часов
+       и минут вокруг крупного времени, тумблер и «Отмена»/«Сохранить». */
+    SetRect(&l->wxDetailBack, 8 + 624 - 120, 92 + 328 - 36, 8 + 624 - 12, 92 + 328 - 8);
+    SetRect(&l->newsReaderBack, 16, 384, 124, 412);
+    SetRect(&l->newsReaderPrev, 8 + 624 - 136, 384, 8 + 624 - 80, 412);
+    SetRect(&l->newsReaderNext, 8 + 624 - 72, 384, 8 + 624 - 16, 412);
+    SetRect(&l->alarmEditHPlus,  128, 128, 184, 156);
+    SetRect(&l->alarmEditHMinus, 128, 164, 184, 192);
+    SetRect(&l->alarmEditMPlus,  456, 128, 512, 156);
+    SetRect(&l->alarmEditMMinus, 456, 164, 512, 192);
+    SetRect(&l->alarmEditToggle, 248, 196, 392, 226);
+    SetRect(&l->alarmEditBack,   24, 384, 164, 412);
+    SetRect(&l->alarmEditSave,  476, 384, 616, 412);
     (void)s;
 }
 
@@ -1512,6 +1740,15 @@ static void PageBody(AmityState *s)
         break;
     case AMITY_PAGE_FILES:
         DrawFilesPage(s, 8, 92, 624, 328);
+        break;
+    case AMITY_PAGE_WX_DETAIL:
+        DrawWxPage(s, 8, 92, 624, 328);
+        break;
+    case AMITY_PAGE_NEWS_READER:
+        DrawNewsReaderPage(s, 8, 92, 624, 328);
+        break;
+    case AMITY_PAGE_ALARM_EDIT:
+        DrawAlarmEditPage(s, 8, 92, 624, 328);
         break;
     default:
         DrawClockPanel(s, 8, 92, 320, 108);
@@ -1671,6 +1908,13 @@ int amity_hit_test(AmityState *s, int x, int y)
         if (InRect(&l.nav[i], x, y)) return AMITY_ACT_NAV_FIRST + i;
     }
     if (s->page == AMITY_PAGE_HOME) {
+        /* детальные страницы (хост v105): карточка погоды открывает прогноз
+           только при DETAILS|1 (старый хост её не знает).  Карточка часов —
+           редактор будильника — доступна всегда: правка живёт локально
+           (escrow), а ALARM_SET уходит хосту при DETAILS|1 или после
+           переподключения. */
+        if (s->detailsOn && InRect(&l.wxCard, x, y)) return AMITY_ACT_WX_DETAIL;
+        if (InRect(&l.clockCard, x, y)) return AMITY_ACT_ALARM_EDIT;
         for (i = 0; i < 6 && i < s->macroCount; i++) {
             if (InRect(&l.macroBtn[i], x, y)) return AMITY_ACT_MACRO_FIRST + i;
         }
@@ -1695,6 +1939,16 @@ int amity_hit_test(AmityState *s, int x, int y)
             if (InRect(&l.calDay[i], x, y)) return AMITY_ACT_CAL_DAY_FIRST + i;
         }
     }
+    if (s->page == AMITY_PAGE_NEWS) {
+        /* строки ленты открывают чтение новости (хост v105): только при
+           DETAILS|1, когда NEWS_REF дал id строки */
+        if (s->detailsOn) {
+            for (i = 0; i < 6 && i < s->newsCount; i++) {
+                if (s->newsId[i][0] && InRect(&l.newsRow[i], x, y))
+                    return AMITY_ACT_NEWS_OPEN_FIRST + i;
+            }
+        }
+    }
     if (s->page == AMITY_PAGE_SYSTEM) {
         if (InRect(&l.ping, x, y)) return AMITY_ACT_PING;
         if (InRect(&l.autostartBtn, x, y)) return AMITY_ACT_AUTOSTART;
@@ -1706,6 +1960,27 @@ int amity_hit_test(AmityState *s, int x, int y)
         if (InRect(&l.notesClear, x, y)) return AMITY_ACT_NOTE_CLEAR;
         if (InRect(&l.notesSend, x, y)) return AMITY_ACT_NOTE_SEND;
         if (InRect(&l.notesBack, x, y)) return AMITY_ACT_NOTE_BACK;
+    }
+    if (s->page == AMITY_PAGE_WX_DETAIL) {
+        if (InRect(&l.wxDetailBack, x, y)) return AMITY_ACT_WX_DETAIL_BACK;
+    }
+    if (s->page == AMITY_PAGE_NEWS_READER) {
+        if (InRect(&l.newsReaderBack, x, y)) return AMITY_ACT_NEWS_READER_BACK;
+        if (s->newsReaderPages > 0) {
+            if (s->newsReaderPage > 1 && InRect(&l.newsReaderPrev, x, y))
+                return AMITY_ACT_NEWS_READER_PREV;
+            if (s->newsReaderPage < s->newsReaderPages && InRect(&l.newsReaderNext, x, y))
+                return AMITY_ACT_NEWS_READER_NEXT;
+        }
+    }
+    if (s->page == AMITY_PAGE_ALARM_EDIT) {
+        if (InRect(&l.alarmEditBack, x, y)) return AMITY_ACT_ALARM_EDIT_BACK;
+        if (InRect(&l.alarmEditSave, x, y)) return AMITY_ACT_ALARM_EDIT_SAVE;
+        if (InRect(&l.alarmEditHPlus, x, y)) return AMITY_ACT_ALARM_EDIT_HPLUS;
+        if (InRect(&l.alarmEditHMinus, x, y)) return AMITY_ACT_ALARM_EDIT_HMINUS;
+        if (InRect(&l.alarmEditMPlus, x, y)) return AMITY_ACT_ALARM_EDIT_MPLUS;
+        if (InRect(&l.alarmEditMMinus, x, y)) return AMITY_ACT_ALARM_EDIT_MMINUS;
+        if (InRect(&l.alarmEditToggle, x, y)) return AMITY_ACT_ALARM_EDIT_TOGGLE;
     }
     if (s->page == AMITY_PAGE_FILES) {
         if (s->updRollback && InRect(&l.filesRollback, x, y))
@@ -1747,4 +2022,49 @@ int amity_hit_test(AmityState *s, int x, int y)
         }
     }
     return AMITY_ACT_NONE;
+}
+
+/* ---------- инкрементальная дорисовка штриха заметок ---------- */
+
+/* Чернила из notes_bits() пишутся в буфер кадра только в прямоугольнике
+   холста (x0,y0)-(x1,y1), затем этот прямоугольник копируется в targetDc.
+   Координаты — холста (0..AMITY_NOTE_W-1), как у notes_line.  Полный кадр не
+   перерисовывается: так штрих на 486 не жрёт время и не роняет промежуточные
+   WM_MOUSEMOVE.  Полный WM_PAINT всё равно восстанавливает кадр из тех же
+   битов, так что картинки не расходятся. */
+void amity_note_ink(HDC targetDc, AmityState *s, int x0, int y0, int x1, int y1)
+{
+    const unsigned char *bits = notes_bits();
+    int lx, ty, rx, by, px, py;
+    (void)s;
+
+    if (!sDc || !sBits) return;
+    lx = x0 < x1 ? x0 : x1;
+    rx = x0 > x1 ? x0 : x1;
+    ty = y0 < y1 ? y0 : y1;
+    by = y0 > y1 ? y0 : y1;
+    if (lx < 0) lx = 0;
+    if (ty < 0) ty = 0;
+    if (rx >= AMITY_NOTE_W) rx = AMITY_NOTE_W - 1;
+    if (by >= AMITY_NOTE_H) by = AMITY_NOTE_H - 1;
+    if (rx < lx || by < ty) return;
+
+    for (py = ty; py <= by; py++) {
+        const unsigned char *brow = bits + py * (AMITY_NOTE_W / 8);
+        unsigned int *row = sBits + (AMITY_NOTE_Y + py) * sW + AMITY_NOTE_X;
+        for (px = lx; px <= rx; px++) {
+            if (brow[px >> 3] & (0x80 >> (px & 7)))
+                row[px] = Pix(C_NOTE_INK);
+        }
+    }
+
+    /* повреждённый прямоугольник на экране: тот же холст, сдвинутый на
+       AMITY_NOTE_X/Y.  BitBlt малого rect вместо полного кадра. */
+    {
+        int sx = AMITY_NOTE_X + lx;
+        int sy = AMITY_NOTE_Y + ty;
+        int sw = rx - lx + 1;
+        int sh = by - ty + 1;
+        BitBlt(targetDc, sx, sy, sw, sh, sDc, sx, sy, SRCCOPY);
+    }
 }

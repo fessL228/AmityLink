@@ -2,6 +2,7 @@ using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text;
 using System.Xml;
 using System.Xml.Linq;
@@ -11,12 +12,19 @@ namespace AmityLink.Host;
 /// <summary>Одна новость для экрана планшета.</summary>
 public sealed class RssItem
 {
-    public RssItem(string title, string source, string hhmm)
+    public RssItem(string id, string title, string source, string hhmm, string? link, string content, bool contentIsSummary)
     {
+        Id = id;
         Title = title;
         Source = source;
         Hhmm = hhmm;
+        Link = link;
+        Content = content;
+        ContentIsSummary = contentIsSummary;
     }
+
+    /// <summary>Стабильный идентификатор новости: 32 символа нижнего регистра hex (NEWS_REF/NEWS_OPEN).</summary>
+    public string Id { get; }
 
     public string Title { get; }
 
@@ -24,6 +32,18 @@ public sealed class RssItem
 
     /// <summary>Время публикации ЧЧ:ММ (локальное); пусто — время неизвестно.</summary>
     public string Hhmm { get; }
+
+    /// <summary>Публичный адрес статьи из ленты (link); null — ссылки нет.</summary>
+    public string? Link { get; }
+
+    /// <summary>
+    /// Текст статьи: полное содержимое ленты (content:encoded / Atom content) либо,
+    /// если полного нет, описание/краткое содержание. Может содержать HTML-разметку.
+    /// </summary>
+    public string Content { get; }
+
+    /// <summary>true — Content содержит только описание/краткое содержание, не полный текст.</summary>
+    public bool ContentIsSummary { get; }
 }
 
 /// <summary>
@@ -295,7 +315,7 @@ public sealed class RssService
 
             var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
             var text = DecodeText(bytes);
-            var parsed = ParseFeed(text);
+            var parsed = ParseFeed(text, url);
             if (parsed.Count == 0)
             {
                 _log.Add("СИСТЕМА", $"RSS {url}: в ответе нет новостей (не XML или пустая лента)");
@@ -320,7 +340,13 @@ public sealed class RssService
     }
 
     /// <summary>Разбирает RSS 2.0 или Atom. XML-сущности и DTD запрещены.</summary>
-    public static List<(DateTimeOffset? Published, RssItem Item)> ParseFeed(string xml)
+    public static List<(DateTimeOffset? Published, RssItem Item)> ParseFeed(string xml) => ParseFeed(xml, null);
+
+    /// <summary>
+    /// Разбирает RSS 2.0 или Atom. feedUrl участвует в стабильном идентификаторе новости:
+    /// одна и та же новость из разных лент получает разные id.
+    /// </summary>
+    public static List<(DateTimeOffset? Published, RssItem Item)> ParseFeed(string xml, string? feedUrl)
     {
         var result = new List<(DateTimeOffset? Published, RssItem Item)>();
 
@@ -345,17 +371,17 @@ public sealed class RssService
 
         if (root.Name.LocalName.Equals("rss", StringComparison.OrdinalIgnoreCase))
         {
-            ParseRss(root, result);
+            ParseRss(root, feedUrl, result);
         }
         else if (root.Name.LocalName.Equals("feed", StringComparison.OrdinalIgnoreCase))
         {
-            ParseAtom(root, result);
+            ParseAtom(root, feedUrl, result);
         }
 
         return result;
     }
 
-    private static void ParseRss(XElement root, List<(DateTimeOffset? Published, RssItem Item)> result)
+    private static void ParseRss(XElement root, string? feedUrl, List<(DateTimeOffset? Published, RssItem Item)> result)
     {
         var channel = LocalFirst(root, "channel");
         var channelTitle = LocalFirst(channel, "title")?.Value?.Trim() ?? string.Empty;
@@ -375,11 +401,21 @@ public sealed class RssService
                 source = channelTitle;
             }
 
-            result.Add((published, MakeItem(title, source, published)));
+            var link = LocalFirst(item, "link")?.Value?.Trim();
+            if (string.IsNullOrEmpty(link)) link = null;
+
+            // content:encoded — полный текст статьи; иначе описание (краткое).
+            var full = LocalFirst(item, "encoded")?.Value;
+            var isSummary = string.IsNullOrEmpty(full);
+            var content = isSummary
+                ? (LocalFirst(item, "description")?.Value ?? string.Empty)
+                : full!;
+
+            result.Add((published, MakeItem(feedUrl, title, link, source, published, content, isSummary)));
         }
     }
 
-    private static void ParseAtom(XElement root, List<(DateTimeOffset? Published, RssItem Item)> result)
+    private static void ParseAtom(XElement root, string? feedUrl, List<(DateTimeOffset? Published, RssItem Item)> result)
     {
         var feedTitle = LocalFirst(root, "title")?.Value?.Trim() ?? string.Empty;
 
@@ -403,19 +439,70 @@ public sealed class RssService
                 source = feedTitle;
             }
 
-            result.Add((published, MakeItem(title, source, published)));
+            // Ссылка на статью: link с rel="alternate" (по умолчанию).
+            var link = LocalElements(entry, "link")
+                .Where(element => ((string?)element.Attribute("rel") ?? "alternate")
+                    .Equals("alternate", StringComparison.OrdinalIgnoreCase))
+                .Select(element => (string?)element.Attribute("href"))
+                .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value));
+            var linkText = string.IsNullOrWhiteSpace(link) ? null : link.Trim();
+
+            // content — полный текст статьи; иначе summary (краткое).
+            var contentElement = LocalFirst(entry, "content");
+            var full = contentElement != null ? ExtractAtomContent(contentElement) : null;
+            var isSummary = string.IsNullOrEmpty(full);
+            var content = isSummary
+                ? (LocalFirst(entry, "summary")?.Value ?? string.Empty)
+                : full!;
+
+            result.Add((published, MakeItem(feedUrl, title, linkText, source, published, content, isSummary)));
         }
     }
 
-    private static RssItem MakeItem(string title, string source, DateTimeOffset? published)
+    /// <summary>
+    /// Текст Atom-элемента content. Для type="xhtml" вложенные элементы сериализуются
+    /// обратно в HTML, чтобы текст статьи не потерял разметку.
+    /// </summary>
+    private static string ExtractAtomContent(XElement content)
+    {
+        var type = ((string?)content.Attribute("type") ?? "text").Trim().ToLowerInvariant();
+        if (type == "xhtml")
+        {
+            return string.Concat(content.Nodes().Select(node => node.ToString(SaveOptions.DisableFormatting)));
+        }
+
+        return content.Value;
+    }
+
+    private static RssItem MakeItem(string? feedUrl, string title, string? link, string source,
+        DateTimeOffset? published, string content, bool isSummary)
     {
         var hhmm = published.HasValue
             ? published.Value.ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture)
             : string.Empty;
         return new RssItem(
+            MakeId(feedUrl, title, link, published),
             Protocol.Truncate(Protocol.CleanText(title), 95),
             Protocol.Truncate(Protocol.CleanText(source), 31),
-            hhmm);
+            hhmm,
+            link,
+            content,
+            isSummary);
+    }
+
+    /// <summary>
+    /// Стабильный идентификатор новости: 32 символа нижнего регистра hex от SHA-256
+    /// ключа (лента + ссылка + дата + заголовок). Не меняется между обновлениями ленты.
+    /// </summary>
+    private static string MakeId(string? feedUrl, string title, string? link, DateTimeOffset? published)
+    {
+        var key = string.Join("|",
+            feedUrl ?? string.Empty,
+            link ?? string.Empty,
+            published?.ToString("O", CultureInfo.InvariantCulture) ?? string.Empty,
+            title);
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(key));
+        return Convert.ToHexString(hash).ToLowerInvariant()[..32];
     }
 
     private static IEnumerable<XElement> LocalElements(XElement? parent, string localName)

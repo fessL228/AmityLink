@@ -31,8 +31,22 @@ public static class Protocol
     /// <summary>Признак поддержки передачи файлов, отправляется после FEATURE клиентам версии 103+.</summary>
     public const string FilesFeature = "FILES|1";
 
+    /// <summary>Минимальная версия клиента, включающая детали: DETAILS|1, WX_DETAIL_*, NEWS_REF, NEWS_TEXT_*, ALARM_SET.</summary>
+    public const int ClientMinDetailsVersion = 105;
+
+    /// <summary>Признак деталей, отправляется после FEATURE клиентам версии 105+.</summary>
+    public const string DetailsFeature = "DETAILS|1";
+
     public const string NewsEnd = "NEWS_END";
     public const string CalendarEventsEnd = "CAL_EVENTS_END";
+    public const string WeatherDetailsEnd = "WX_DETAIL_END";
+    public const string NewsTextEnd = "NEWS_TEXT_END";
+
+    /// <summary>Максимум строк текста статьи на одну страницу (NEWS_TEXT_LINE).</summary>
+    public const int NewsLinesPerPage = 12;
+
+    /// <summary>Максимальная длина строки текста статьи в байтах CP1251.</summary>
+    public const int NewsLineLength = 76;
 
     static Protocol()
     {
@@ -156,6 +170,19 @@ public static class Protocol
         return builder.ToString();
     }
 
+    /// <summary>
+    /// Строка текста для поля протокола: проходит CleanText, символы, непредставимые
+    /// в CP1251 (эмодзи и прочие), заменяются на «?», затем текст усекается до maxLength.
+    /// Применяется к строкам текста статьи.
+    /// </summary>
+    public static string CleanLine(string? text, int maxLength)
+    {
+        var cleaned = CleanText(text);
+        if (cleaned.Length == 0 || maxLength <= 0) return string.Empty;
+        cleaned = Cp1251.GetString(Cp1251.GetBytes(cleaned));
+        return Truncate(cleaned, maxLength);
+    }
+
     public static string HostReply(string hostName, int tcpPort) =>
         FormattableString.Invariant($"AMITY-HOST|{Version}|{tcpPort}|{Ascii(hostName, 32)}");
 
@@ -203,6 +230,36 @@ public static class Protocol
     /// <summary>Новость: заголовок (до 95), источник (до 31) и время ЧЧ:ММ (может быть пустым).</summary>
     public static string NewsItem(string? title, string? source, string? hhmm) =>
         FormattableString.Invariant($"NEWS_ITEM|{Truncate(CleanText(title), 95)}|{Truncate(CleanText(source), 31)}|{CleanText(hhmm)}");
+
+    /// <summary>
+    /// Стабильный идентификатор новости для клиентов 105+ (NEWS_OPEN): строка, номер
+    /// позиции в каскаде (с нуля) и 32 символа нижнего регистра hex.
+    /// </summary>
+    public static string NewsRef(int row, string? id) =>
+        FormattableString.Invariant($"NEWS_REF|{Math.Max(0, row)}|{CleanText(id)}");
+
+    /// <summary>
+    /// Текст статьи: id новости, запрошенная страница (с нуля), всего страниц (0 — текст
+    /// недоступен) и признак полноты: full/summary/none.
+    /// </summary>
+    public static string NewsTextBegin(string? id, int page, int totalPages, string kind) =>
+        FormattableString.Invariant($"NEWS_TEXT_BEGIN|{CleanText(id)}|{Math.Max(0, page)}|{Math.Max(0, totalPages)}|{CleanText(kind)}");
+
+    /// <summary>Строка текста статьи: до 76 байт CP1251, без символов «|», CR и LF.</summary>
+    public static string NewsTextLine(string? line) =>
+        FormattableString.Invariant($"NEWS_TEXT_LINE|{CleanLine(line, NewsLineLength)}");
+
+    /// <summary>Начало детального прогноза: число слотов (0 — прогноз недоступен).</summary>
+    public static string WeatherDetailsBegin(int count) =>
+        FormattableString.Invariant($"WX_DETAIL_BEGIN|{Math.Clamp(count, 0, 8)}");
+
+    /// <summary>Слот прогноза: день (0 — сегодня, 1 — завтра), час (0/6/12/18), температура °C и код WMO.</summary>
+    public static string WeatherSlot(int day, int hour, int tempC, int wmo) =>
+        FormattableString.Invariant($"WX_SLOT|{day}|{hour}|{tempC}|{wmo}");
+
+    /// <summary>Ответ на настройку будильника с планшета.</summary>
+    public static string AlarmSetAck(bool ok) =>
+        FormattableString.Invariant($"ALARM_SET_ACK|{(ok ? "ok" : "error")}");
 
     /// <summary>
     /// Состояние проигрывателя. Пустой заголовок означает «проигрыватель недоступен».

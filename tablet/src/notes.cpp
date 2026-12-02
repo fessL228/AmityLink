@@ -33,7 +33,7 @@ void notes_set_pixel(int x, int y, int ink)
    обрывался раньше.  Симметричная версия с err = step/2 и двумя ветками
    e2 >= dx / e2 <= dy ломалась на горизонтали (dx=10, dy=0: не срабатывала
    ни одна ветка, рисовалась одна точка) и на пологих наклонах. */
-void notes_line(int x0, int y0, int x1, int y1, int ink)
+void notes_path(int x0, int y0, int x1, int y1, notes_path_cb fn, void *ctx)
 {
     int dx, dy, step, sx, sy, err, i;
 
@@ -42,15 +42,13 @@ void notes_line(int x0, int y0, int x1, int y1, int ink)
     if (dx < 0) { dx = -dx; sx = -1; } else sx = 1;
     if (dy < 0) { dy = -dy; sy = -1; } else sy = 1;
     step = (dx > dy) ? dx : dy;
-    if (step == 0) {
-        notes_set_pixel(x0, y0, ink);
-        return;
-    }
     /* Доминирующая ось шагает всегда, вторая — по накопленной ошибке.
        err = step/2 смещает на полшага, чтобы линия была симметричной. */
     err = step / 2;
     for (i = 0; i <= step; i++) {
-        notes_set_pixel(x0, y0, ink);
+        if (x0 >= 0 && x0 < AMITY_NOTE_W && y0 >= 0 && y0 < AMITY_NOTE_H)
+            fn(x0, y0, ctx);
+        if (i == step) break;
         if (dx > dy) {
             err += dy;                      /* доминирует X */
             if (err >= step) { err -= step; y0 += sy; }
@@ -61,6 +59,20 @@ void notes_line(int x0, int y0, int x1, int y1, int ink)
             y0 += sy;
         }
     }
+}
+
+typedef struct { int ink; } LineCtx;
+
+static void line_cb(int x, int y, void *ctx)
+{
+    notes_set_pixel(x, y, ((LineCtx *)ctx)->ink);
+}
+
+void notes_line(int x0, int y0, int x1, int y1, int ink)
+{
+    LineCtx c;
+    c.ink = ink;
+    notes_path(x0, y0, x1, y1, line_cb, &c);
 }
 
 int notes_load(void)

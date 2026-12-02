@@ -156,6 +156,10 @@ int store_load_alarm(AmityState *s, long *lastRingDay)
     s->alarmDateY = (int)GetPrivateProfileIntA("alarm", "StartYear", 0, path);
     s->alarmDateM = (int)GetPrivateProfileIntA("alarm", "StartMonth", 0, path);
     s->alarmDateD = (int)GetPrivateProfileIntA("alarm", "StartDay", 0, path);
+    /* escrow (хост v105): правка сохранена, но ALARM_SET_ACK|ok ещё не
+       пришёл.  Переживает перезапуск, чтобы входящий snapshot не затирал
+       правку раньше времени; снимается ACK или переподключением. */
+    s->alarmDirty = GetPrivateProfileIntA("alarm", "Pending", 0, path) ? 1 : 0;
     if (lastRingDay)
         *lastRingDay = (long)GetPrivateProfileIntA("alarm", "LastRingDay", 0, path);
     return 1;
@@ -185,6 +189,8 @@ void store_save_alarm(const AmityState *s, long lastRingDay)
     WritePrivateProfileStringA("alarm", "StartDay", buf, path);
     sprintf(buf, "%ld", lastRingDay);
     WritePrivateProfileStringA("alarm", "LastRingDay", buf, path);
+    sprintf(buf, "%d", s->alarmDirty ? 1 : 0);
+    WritePrivateProfileStringA("alarm", "Pending", buf, path);
 }
 
 /* ---------- [ui] ---------- */

@@ -20,7 +20,14 @@
 /* Пиксель чернил: 1 — нарисован, 0 — бумага. */
 void notes_set_pixel(int x, int y, int ink);
 
-/* Линия Брезенхема с обрезкой по холсту. */
+/* Общий проход Брезенхема с обрезкой по холсту: вызывает fn(x, y, ctx) для
+   каждой точки отрезка (точки вне холста не вызываются, но шаг по полной
+   прямой идёт до края).  notes_line() рисует тем же проходом; по нему же
+   main.cpp считает прямоугольник повреждения для инкрементальной отрисовки. */
+typedef void (*notes_path_cb)(int x, int y, void *ctx);
+void notes_path(int x0, int y0, int x1, int y1, notes_path_cb fn, void *ctx);
+
+/* Линия Брезенхема: тот же проход, но чернила пишет в холст. */
 void notes_line(int x0, int y0, int x1, int y1, int ink);
 
 void notes_clear(void);

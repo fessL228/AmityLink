@@ -24,6 +24,12 @@
 #define PING_MS       3000
 #define SNOOZE_SEC    300
 
+/* Таймаут запросов детальных страниц (хост v105): если хост объявил
+   DETAILS|1, но не ответил на WX_DETAIL_REQ / NEWS_OPEN (нет прогноза,
+   сбой чтения статьи), загрузка снимается, чтобы экран не висел на
+   «Загрузка…» и не рисовал пустой кадр вечно. */
+#define DETAIL_LOAD_TIMEOUT_MS 12000
+
 /* Заметки: 8000 байт холста уходят 50 кусками по 160 байт (320 hex-цифр). */
 #define NOTE_CHUNKS     50
 #define NOTE_CHUNK_BYTES (AMITY_NOTE_BYTES / NOTE_CHUNKS)
@@ -247,6 +253,173 @@ static void player_seek(int x)
     send_line(buf);
 }
 
+/* ---------- детальные страницы (хост v105) ----------
+   Карточка погоды на главной открывает прогноз по часам (WX_DETAIL_REQ ->
+   WX_DETAIL_BEGIN/SLOT/END), строка ленты — чтение новости по страницам
+   (NEWS_OPEN -> NEWS_TEXT_BEGIN/LINE/END), карточка часов — редактор
+   будильника (ALARM_SET -> ALARM_SET_ACK).  Запросы уходят только при
+   DETAILS|1 (detailsOn); редактор будильника работает и локально. */
+
+static void send_wx_detail_req(void)
+{
+    if (!gState.detailsOn) return;
+    if (!gWelcomed || !net_is_connected()) return;
+    gState.wxDetailLoading = 1;
+    gState.wxDetailValid = 0;
+    gState.wxDetailReqTick = GetTickCount();
+    send_line("WX_DETAIL_REQ");
+}
+
+static void send_news_open(int page)
+{
+    char buf[80];
+    if (!gState.detailsOn) return;
+    if (!gWelcomed || !net_is_connected()) return;
+    if (!gState.newsReaderId[0]) return;
+    if (page < 1) page = 1;
+    gState.newsReaderPage = page;
+    gState.newsReaderLoading = 1;
+    gState.newsReaderCount = 0;
+    gState.newsReaderReqTick = GetTickCount();
+    /* страницы в wire — с нуля (NEWS_TEXT_BEGIN эхом возвращает ту же),
+       внутри читателя они с единицы для подписи «1/3» */
+    sprintf(buf, "NEWS_OPEN|%s|%d", gState.newsReaderId, page - 1);
+    send_line(buf);
+}
+
+static void send_alarm_set(void)
+{
+    char buf[32];
+    if (!gWelcomed || !net_is_connected()) {
+        /* нет связи: правка остаётся локальной (Pending в amity.ini),
+           статус — ошибка; повторная отправка при следующем DETAILS|1 */
+        gState.alarmSyncState = 1;
+        return;
+    }
+    if (!gState.detailsOn) {
+        /* детальные страницы ещё не согласованы (старый хост или до
+           DETAILS|1): escrow жив, повторная отправка при DETAILS|1 */
+        gState.alarmSyncState = 1;
+        return;
+    }
+    if (gState.alarmInFlight) {
+        /* прошлый ALARM_SET ещё без ACK: не дублируем, правка новее
+           ушедшей — alarmResend отправит её после ACK или DETAILS|1 */
+        gState.alarmResend = 1;
+        return;
+    }
+    sprintf(buf, "ALARM_SET|%02d%02d|%d",
+            gState.alarmHour, gState.alarmMin, gState.alarmEnabled ? 1 : 0);
+    if (send_line(buf)) {
+        gState.alarmSentHour = gState.alarmHour;
+        gState.alarmSentMin = gState.alarmMin;
+        gState.alarmSentEnabled = gState.alarmEnabled ? 1 : 0;
+        gState.alarmSyncState = 2;
+        gState.alarmInFlight = 1;
+        gState.alarmResend = 0;
+    } else {
+        gState.alarmSyncState = 1;
+    }
+}
+
+/* Открыть чтение новости с указанной строки ленты. */
+static void news_open_row(int row)
+{
+    if (!gState.detailsOn) return;
+    if (row < 0 || row >= gState.newsCount) return;
+    if (!gState.newsId[row][0]) return;         /* старый хост: id нет */
+    gState.newsReaderRow = row;
+    /* Заголовок копируется на момент открытия: лента может обновиться
+       (NEWS_END), и строка укажет на другую статью или выйдет за список —
+       читатель показывает копию, а не текущую строку. */
+    setstr(gState.newsReaderTitle, (int)sizeof gState.newsReaderTitle,
+           gState.news[row].title);
+    setstr(gState.newsReaderId, (int)sizeof gState.newsReaderId,
+           gState.newsId[row]);
+    gState.newsReaderPages = 0;
+    gState.newsReaderKind = 0;
+    gState.newsReaderLoading = 0;
+    gState.page = AMITY_PAGE_NEWS_READER;
+    store_save_page(gState.page);
+    send_news_open(1);
+}
+
+/* ---------- редактор будильника ---------- */
+
+/* Ввод цифрами: две первые цифры — часы, две следующие — минуты; Enter
+   сохраняет.  Клавиатуры на планшете нет, но внешняя USB/на экранной
+   клавиатуре цифры практичны. */
+static char  sAlarmTyped[5];
+static int   sAlarmTypedLen;
+
+static void alarm_edit_open(void)
+{
+    gState.alarmEditActive = 1;
+    gState.alarmEditHour = gState.alarmHour;
+    gState.alarmEditMin = gState.alarmMin;
+    gState.alarmEditEnabled = gState.alarmEnabled;
+    gState.alarmSyncState = -1;
+    sAlarmTypedLen = 0;
+    gState.page = AMITY_PAGE_ALARM_EDIT;
+    store_save_page(gState.page);
+}
+
+static void alarm_edit_close(void)
+{
+    gState.alarmEditActive = 0;
+    gState.page = AMITY_PAGE_HOME;
+    store_save_page(gState.page);
+}
+
+static void alarm_edit_save(void)
+{
+    /* ввод цифрами не обязан давать валидное время (25:99): клампим,
+       чтобы в хост и в amity.ini не ушёл мусор */
+    if (gState.alarmEditHour < 0) gState.alarmEditHour = 0;
+    if (gState.alarmEditHour > 23) gState.alarmEditHour = 23;
+    if (gState.alarmEditMin < 0) gState.alarmEditMin = 0;
+    if (gState.alarmEditMin > 59) gState.alarmEditMin = 59;
+    gState.alarmEnabled = gState.alarmEditEnabled;
+    gState.alarmHour = gState.alarmEditHour;
+    gState.alarmMin = gState.alarmEditMin;
+    /* escrow ставится до записи: даже если связи нет и ALARM_SET не уйдёт,
+       Pending=1 уже в amity.ini, и входящий snapshot не затрёт правку.
+       alarmResend поднимается заранее: правка заведомо новее любой летящей
+       отправки, и если прошлый ALARM_SET ещё без ACK, свежий уйдёт после
+       него (старый ACK не зачистит новую правку). */
+    gState.alarmDirty = 1;
+    gState.alarmSyncState = 2;
+    gState.alarmResend = 1;
+    store_save_alarm(&gState, gLastRingDay);
+    gState.alarmEditActive = 0;
+    gState.page = AMITY_PAGE_HOME;
+    store_save_page(gState.page);
+    send_alarm_set();
+}
+
+static void alarm_edit_digit(int d)
+{
+    int h, m;
+    if (sAlarmTypedLen >= 4) return;
+    /* не принимаем цифру, которая даст невалидное время: часы 0-23,
+       минуты 0-59 (ввод с клавиатуры без экранной цифровой панели) */
+    if (sAlarmTypedLen == 1) {
+        h = (sAlarmTyped[0] - '0') * 10 + d;
+        if (h > 23) return;
+    } else if (sAlarmTypedLen == 2) {
+        if (d > 5) return;                   /* первая цифра минут: 0-5 */
+    } else if (sAlarmTypedLen == 3) {
+        m = (sAlarmTyped[2] - '0') * 10 + d;
+        if (m > 59) return;
+    }
+    sAlarmTyped[sAlarmTypedLen++] = (char)('0' + d);
+    sAlarmTyped[sAlarmTypedLen] = 0;
+    if (sAlarmTypedLen == 2)
+        gState.alarmEditHour = (sAlarmTyped[0] - '0') * 10 + (sAlarmTyped[1] - '0');
+    else if (sAlarmTypedLen == 4)
+        gState.alarmEditMin = (sAlarmTyped[2] - '0') * 10 + (sAlarmTyped[3] - '0');
+}
+
 /* ---------- заметки: отправка ---------- */
 
 /* Кусок снимка в hex (160 байт = 320 цифр). */
@@ -306,6 +479,15 @@ static void on_connected(void)
     net_clear_error();
     gState.latencyMs = -1;      /* первый PONG ещё не приходил */
     proto_reset_ping();         /* PONG со старой сессии своим не сочтём */
+    /* Новая сессия: детальные страницы согласуются заново (хост сам
+       объявит DETAILS|1).  Escrow будильника живёт до ALARM_SET_ACK|ok:
+       правка не затирается свежим snapshot и повторно уходит хосту, как
+       только DETAILS|1 подтвердит детальные страницы.  Летящий ALARM_SET
+       старой сессии устарел: флаги полёта сбрасываются, alarmDirty остаётся. */
+    gState.detailsOn = 0;
+    gState.alarmSyncState = -1;
+    gState.alarmInFlight = 0;
+    gState.alarmResend = 0;
     send_hello();
 }
 
@@ -317,7 +499,8 @@ static void on_welcome(void)
     gState.lastError[0] = 0;
     amity_log("welcome", 0);
     /* Согласование расширений v102: хост, знающий WX/NEWS/PLAYBACK/NOTE/
-       CAL_EVENTS, ответит FEATURE|1; старый хост просто не знает команды. */
+       CAL_EVENTS, ответит FEATURE|1; старый хост просто не знает команды.
+       v105: хост сам объявляет DETAILS|1, клиентской строки не требуется. */
     send_line("FEATURE|1");
     if (gState.page == AMITY_PAGE_CALENDAR) send_cal_req();
 }
@@ -977,6 +1160,10 @@ static void handle_action(int act, int x, int y)
         macro_press(act - AMITY_ACT_MACRO_FIRST);
         return;
     }
+    if (act >= AMITY_ACT_NEWS_OPEN_FIRST && act < AMITY_ACT_NEWS_OPEN_FIRST + AMITY_MAX_NEWS) {
+        news_open_row(act - AMITY_ACT_NEWS_OPEN_FIRST);
+        return;
+    }
     if (act >= AMITY_ACT_NAV_FIRST && act < AMITY_ACT_NAV_FIRST + 4) {
         int page = act - AMITY_ACT_NAV_FIRST;
         gState.page = page;
@@ -1051,6 +1238,59 @@ static void handle_action(int act, int x, int y)
     case AMITY_ACT_FILES_ROLLBACK:
         ft_rollback();
         break;
+    /* детальные страницы (хост v105) */
+    case AMITY_ACT_WX_DETAIL:
+        if (gState.detailsOn) {
+            gState.page = AMITY_PAGE_WX_DETAIL;
+            store_save_page(gState.page);
+            send_wx_detail_req();
+        }
+        break;
+    case AMITY_ACT_WX_DETAIL_BACK:
+        gState.page = AMITY_PAGE_HOME;
+        store_save_page(gState.page);
+        break;
+    case AMITY_ACT_NEWS_READER_BACK:
+        gState.page = AMITY_PAGE_NEWS;
+        store_save_page(gState.page);
+        break;
+    case AMITY_ACT_NEWS_READER_PREV:
+        if (gState.newsReaderPages > 0 && gState.newsReaderPage > 1)
+            send_news_open(gState.newsReaderPage - 1);
+        break;
+    case AMITY_ACT_NEWS_READER_NEXT:
+        if (gState.newsReaderPages > 0 && gState.newsReaderPage < gState.newsReaderPages)
+            send_news_open(gState.newsReaderPage + 1);
+        break;
+    case AMITY_ACT_ALARM_EDIT:
+        alarm_edit_open();
+        break;
+    case AMITY_ACT_ALARM_EDIT_BACK:
+        alarm_edit_close();
+        break;
+    case AMITY_ACT_ALARM_EDIT_SAVE:
+        alarm_edit_save();
+        break;
+    case AMITY_ACT_ALARM_EDIT_HPLUS:
+        sAlarmTypedLen = 0;
+        if (++gState.alarmEditHour > 23) gState.alarmEditHour = 0;
+        break;
+    case AMITY_ACT_ALARM_EDIT_HMINUS:
+        sAlarmTypedLen = 0;
+        if (--gState.alarmEditHour < 0) gState.alarmEditHour = 23;
+        break;
+    case AMITY_ACT_ALARM_EDIT_MPLUS:
+        sAlarmTypedLen = 0;
+        if (++gState.alarmEditMin > 59) gState.alarmEditMin = 0;
+        break;
+    case AMITY_ACT_ALARM_EDIT_MMINUS:
+        sAlarmTypedLen = 0;
+        if (--gState.alarmEditMin < 0) gState.alarmEditMin = 59;
+        break;
+    case AMITY_ACT_ALARM_EDIT_TOGGLE:
+        sAlarmTypedLen = 0;
+        gState.alarmEditEnabled = gState.alarmEditEnabled ? 0 : 1;
+        break;
     case AMITY_ACT_NOTES:
         gState.page = AMITY_PAGE_NOTES;
         store_save_page(gState.page);
@@ -1103,6 +1343,10 @@ static int app_tick(void)
 
     if (gWelcomed && !net_is_connected()) {
         gWelcomed = 0;
+        /* оборванные запросы детальных страниц больше не ждём: загрузка
+           снимется, чтобы экран не висел на «Загрузка…» после разрыва */
+        gState.wxDetailLoading = 0;
+        gState.newsReaderLoading = 0;
         amity_log("link lost", 0);
     }
     if (net_take_connected()) on_connected();
@@ -1130,6 +1374,26 @@ static int app_tick(void)
         }
         if (flags & AMITY_PF_FILES) {
             amity_log("files on", 0);
+        }
+        if (flags & AMITY_PF_DETAILS) {
+            /* детальные страницы согласованы (хост v105): если escrow
+               будильника жив (сохранили без связи или ACK не пришёл),
+               отправляем ALARM_SET снова — идемпотентно, те же значения */
+            amity_log("details on", 0);
+            if (gState.alarmDirty) send_alarm_set();
+        }
+        if (flags & AMITY_PF_WX_DETAIL) {
+            /* прогноз по часам обновился; кадр перерисуется по dirty выше */
+        }
+        if (flags & AMITY_PF_NEWS_TEXT) {
+            /* текст новости обновился; читатель перерисуется по dirty */
+        }
+        if (flags & AMITY_PF_ALARM_ACK) {
+            /* итог ALARM_SET: escrow мог быть снят парсером; зафиксируем
+               в amity.ini.  Если ACK закрыл только старую отправку, а правка
+               уже новее (alarmResend) — шлём текущие значения сразу. */
+            store_save_alarm(&gState, gLastRingDay);
+            if (gState.alarmDirty && gState.alarmResend) send_alarm_set();
         }
         if (flags & AMITY_PF_FT_UPLOAD) {
             /* ПК разрешил отправку: начинаем сеанс PUT */
@@ -1190,6 +1454,20 @@ static int app_tick(void)
     }
 
     if (gNoteSending) dirty = 1;    /* заметка уходит кусками: прогресс виден */
+
+    /* Таймаут загрузки детальных страниц: запрос ушёл, ответа нет (хост без
+       прогноза, сбой чтения статьи) — снимаем загрузку, экран покажет «-» /
+       «Текст недоступен» вместо вечной «Загрузка…» */
+    if (gState.wxDetailLoading && gState.wxDetailReqTick &&
+        (DWORD)(now - gState.wxDetailReqTick) >= DETAIL_LOAD_TIMEOUT_MS) {
+        gState.wxDetailLoading = 0;
+        dirty = 1;
+    }
+    if (gState.newsReaderLoading && gState.newsReaderReqTick &&
+        (DWORD)(now - gState.newsReaderReqTick) >= DETAIL_LOAD_TIMEOUT_MS) {
+        gState.newsReaderLoading = 0;
+        dirty = 1;
+    }
 
     if (gWelcomed && net_is_connected() && (DWORD)(now - gLastPingTick) >= PING_MS) send_ping();
 
@@ -1294,16 +1572,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             if (gState.page == AMITY_PAGE_NOTES && act == AMITY_ACT_NOTE_CANVAS) {
                 /* начало штриха на холсте: рисуем сами, сеть не трогаем */
+                HDC dc;
                 gPenDown = 1;
                 gPenLost = 0;
                 gPenX = x - AMITY_NOTE_X;
                 gPenY = y - AMITY_NOTE_Y;
                 notes_set_pixel(gPenX, gPenY, 1);
                 SetCapture(hwnd);
+                /* точку чернил показываем сразу, полный кадр не трогаем:
+                   во время штриха полная перерисовка на 486 роняет
+                   промежуточные WM_MOUSEMOVE (кривые превращаются в прямые) */
+                dc = GetDC(hwnd);
+                amity_note_ink(dc, &gState, gPenX, gPenY, gPenX, gPenY);
+                ReleaseDC(hwnd, dc);
             } else {
                 handle_action(act, x, y);
+                InvalidateRect(hwnd, NULL, FALSE);
             }
-            InvalidateRect(hwnd, NULL, FALSE);
         }
         return 0;
     case WM_MOUSEMOVE:
@@ -1320,10 +1605,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     gPenY = cy;
                     gPenLost = 0;
                 } else if (cx != gPenX || cy != gPenY) {
+                    HDC dc;
                     notes_line(gPenX, gPenY, cx, cy, 1);
+                    /* только повреждённый прямоугольник сегмента: чернила
+                       пишутся в буфер кадра и копируются малым BitBlt */
+                    dc = GetDC(hwnd);
+                    amity_note_ink(dc, &gState, gPenX, gPenY, cx, cy);
+                    ReleaseDC(hwnd, dc);
                     gPenX = cx;
                     gPenY = cy;
-                    InvalidateRect(hwnd, NULL, FALSE);
                 }
             } else {
                 /* перо ушло за холст: чернила не продолжаем */
@@ -1357,11 +1647,27 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_TIMER:
         if (wp == TIMER_TICK) {
-            if (app_tick()) InvalidateRect(hwnd, NULL, FALSE);
+            /* Во время активного штриха полный кадр не перерисовываем:
+               на 486 это роняет промежуточные WM_MOUSEMOVE (кривые
+               превращаются в прямые).  Сегмент уже показан малым BitBlt;
+               исключение — звонящий будильник, ему кадр нужен. */
+            if (!gPenDown || gState.alarmRinging) {
+                if (app_tick()) InvalidateRect(hwnd, NULL, FALSE);
+            }
         }
         return 0;
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) DestroyWindow(hwnd);
+        else if (gState.page == AMITY_PAGE_ALARM_EDIT) {
+            /* ввод времени цифрами: ЧЧ:ММ, Enter сохраняет */
+            if (wp >= '0' && wp <= '9') {
+                alarm_edit_digit((int)(wp - '0'));
+                InvalidateRect(hwnd, NULL, FALSE);
+            } else if (wp == VK_RETURN) {
+                alarm_edit_save();
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+        }
         return 0;
     case WM_CLOSE:
         DestroyWindow(hwnd);

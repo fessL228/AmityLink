@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 
 namespace AmityLink.Host;
 
@@ -20,6 +21,8 @@ public sealed class HostCore : ISessionHandler
     private const int NoteMaxConcurrent = 2;
     private static readonly TimeSpan WeatherRefreshInterval = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan RssRefreshInterval = TimeSpan.FromMinutes(15);
+    /// <summary>Стабильный id новости из NEWS_REF: 32 символа нижнего регистра hex.</summary>
+    private static readonly Regex NewsIdPattern = new("^[0-9a-f]{32}$", RegexOptions.Compiled);
 
     /// <summary>Один незавершённый приём заметки с планшета (50 кусков по 160 байт = 8000 байт).</summary>
     private sealed class NoteTransfer
@@ -43,6 +46,7 @@ public sealed class HostCore : ISessionHandler
         Playback = new PlaybackService(log);
         Notes = new NotesStore(settingsStore);
         Files = new FileTransferService(log);
+        Articles = new ArticleReader(log);
         Discovery = new DiscoveryServer(log, settingsStore.Current.DiscoveryPort, () => TcpPort, () => HostName);
         Tcp = new TcpServer(log, this, settingsStore.Current.TcpPort, Files);
 
@@ -70,6 +74,9 @@ public sealed class HostCore : ISessionHandler
     public RssService Rss { get; }
 
     public PlaybackService Playback { get; }
+
+    /// <summary>Текст статей для клиентов 105+ (NEWS_OPEN … NEWS_TEXT_*).</summary>
+    public ArticleReader Articles { get; }
 
     /// <summary>Передача файлов с планшетом: предложения, загрузки, токены и статусы.</summary>
     public FileTransferService Files { get; }
@@ -174,6 +181,8 @@ public sealed class HostCore : ISessionHandler
             }
         }, null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
 
+        // Опрос проигрывателя — раз в секунду: прогресс на планшете не должен замирать.
+        // Погода и новости в этом же тике дешёвые (RefreshIfStaleAsync, интервал 15 минут).
         _featureTimer = new System.Threading.Timer(_ =>
         {
             try
@@ -202,7 +211,7 @@ public sealed class HostCore : ISessionHandler
             {
                 Log.Add("СИСТЕМА", "ошибка обновления новостей: " + ex.Message);
             }
-        }, null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(3));
+        }, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
 
         Log.Add("СИСТЕМА",
             string.Format(CultureInfo.InvariantCulture,
@@ -525,15 +534,23 @@ public sealed class HostCore : ISessionHandler
     public void BroadcastExtensions()
     {
         Tcp.Broadcast(Weather.CurrentFrame, session => session.SupportsExtensions);
+        BroadcastNewsBatch(session => session.SupportsExtensions);
+        Tcp.Broadcast(Playback.CurrentFrame, session => session.SupportsExtensions);
+    }
 
-        Tcp.Broadcast(Protocol.NewsBegin(), session => session.SupportsExtensions);
+    /// <summary>NEWS_BEGIN, NEWS_ITEM (+ NEWS_REF клиентам 105+) и NEWS_END всем клиентам фильтра.</summary>
+    private void BroadcastNewsBatch(Func<ClientSession, bool> filter)
+    {
+        Tcp.Broadcast(Protocol.NewsBegin(), filter);
+        var row = 0;
         foreach (var item in Rss.Items)
         {
-            Tcp.Broadcast(Protocol.NewsItem(item.Title, item.Source, item.Hhmm), session => session.SupportsExtensions);
+            Tcp.Broadcast(Protocol.NewsItem(item.Title, item.Source, item.Hhmm), filter);
+            Tcp.Broadcast(Protocol.NewsRef(row, item.Id), session => filter(session) && session.SupportsDetails);
+            row++;
         }
 
-        Tcp.Broadcast(Protocol.NewsEnd, session => session.SupportsExtensions);
-        Tcp.Broadcast(Playback.CurrentFrame, session => session.SupportsExtensions);
+        Tcp.Broadcast(Protocol.NewsEnd, filter);
     }
 
     private void OnWeatherChanged()
@@ -543,13 +560,7 @@ public sealed class HostCore : ISessionHandler
 
     private void OnRssChanged()
     {
-        Tcp.Broadcast(Protocol.NewsBegin(), session => session.SupportsExtensions);
-        foreach (var item in Rss.Items)
-        {
-            Tcp.Broadcast(Protocol.NewsItem(item.Title, item.Source, item.Hhmm), session => session.SupportsExtensions);
-        }
-
-        Tcp.Broadcast(Protocol.NewsEnd, session => session.SupportsExtensions);
+        BroadcastNewsBatch(session => session.SupportsExtensions);
     }
 
     private void OnPlaybackChanged()
@@ -602,6 +613,15 @@ public sealed class HostCore : ISessionHandler
             case "FILE_RESULT":
                 HandleFileResult(session, line);
                 break;
+            case "WX_DETAIL_REQ":
+                HandleWeatherDetailRequest(session, parts);
+                break;
+            case "NEWS_OPEN":
+                HandleNewsOpen(session, parts);
+                break;
+            case "ALARM_SET":
+                HandleAlarmSet(session, parts);
+                break;
             default:
                 Log.Add("СИСТЕМА", $"{session.Tag}: неизвестная команда «{parts[0]}»");
                 break;
@@ -628,6 +648,11 @@ public sealed class HostCore : ISessionHandler
         if (session.SupportsExtensions)
         {
             session.Send(Protocol.Feature);
+        }
+
+        if (session.SupportsDetails)
+        {
+            session.Send(Protocol.DetailsFeature);
         }
 
         if (session.SupportsFiles)
@@ -659,9 +684,16 @@ public sealed class HostCore : ISessionHandler
         session.Send(Weather.CurrentFrame);
 
         session.Send(Protocol.NewsBegin());
+        var row = 0;
         foreach (var item in Rss.Items)
         {
             session.Send(Protocol.NewsItem(item.Title, item.Source, item.Hhmm));
+            if (session.SupportsDetails)
+            {
+                session.Send(Protocol.NewsRef(row, item.Id));
+            }
+
+            row++;
         }
 
         session.Send(Protocol.NewsEnd);
@@ -758,6 +790,156 @@ public sealed class HostCore : ISessionHandler
         var action = parts[2].Trim().ToLowerInvariant();
         var seconds = parts.Length > 3 ? parts[3].Trim() : null;
         Playback.HandleCommand(generation, action, seconds);
+    }
+
+    // ----- Детали (клиент 105+): WX_DETAIL_REQ, NEWS_OPEN, ALARM_SET -----
+
+    /// <summary>
+    /// WX_DETAIL_REQ — детальный прогноз из кэша погоды (WX_DETAIL_BEGIN … WX_SLOT … WX_DETAIL_END).
+    /// Принимается только от клиентов 105+; адрес планшета в запрос не входит.
+    /// Если прогноза ещё нет или он устарел (например, переход через полночь в поясе точки),
+    /// хост ждёт текущее обновление (если оно идёт — стартовое или по таймеру), при
+    /// необходимости обновляется сам и отвечает свежими слотами, а не пустым списком.
+    /// </summary>
+    private void HandleWeatherDetailRequest(ClientSession session, string[] parts)
+    {
+        if (!session.SupportsDetails)
+        {
+            Log.Add("СИСТЕМА", $"{session.Tag}: WX_DETAIL_REQ от клиента без поддержки деталей проигнорирован");
+            return;
+        }
+
+        if (Weather.DetailSlots.Count > 0 && !Weather.DetailSlotsStale)
+        {
+            SendWeatherDetailSlots(session);
+            _ = Weather.RefreshIfStaleAsync(WeatherRefreshInterval, CancellationToken.None);
+            return;
+        }
+
+        // Кэш пуст или устарел: ждём завершения текущего обновления (дублирующий запрос
+        // не запускается) и отвечаем по факту. Таймаут — чтобы планшет не ждал вечно;
+        // при недоступности сети слоты останутся пустыми.
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                await Weather.EnsureDetailSlotsAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Log.Add("СИСТЕМА", $"{session.Tag}: обновление погоды для деталей — {ex.GetType().Name}");
+            }
+
+            SendWeatherDetailSlots(session);
+        });
+    }
+
+    private void SendWeatherDetailSlots(ClientSession session)
+    {
+        var slots = Weather.DetailSlots;
+        session.Send(Protocol.WeatherDetailsBegin(slots.Count));
+        foreach (var slot in slots)
+        {
+            session.Send(Protocol.WeatherSlot(slot.Day, slot.Hour, slot.TempC, slot.Wmo));
+        }
+
+        session.Send(Protocol.WeatherDetailsEnd);
+        Log.Add("СИСТЕМА", $"{session.Tag}: детальный прогноз — слотов: {slots.Count}");
+    }
+
+    /// <summary>
+    /// NEWS_OPEN|&lt;id&gt;|&lt;page&gt; — текст статьи по стабильному id (только клиенты 105+).
+    /// Ссылки берутся только из кэша лент по id; произвольные адреса с планшета не принимаются.
+    /// На сессию действует один запрос: новый NEWS_OPEN отменяет прежний, ответ устаревшего
+    /// поколения не отправляется, чтобы кадры NEWS_TEXT_* не перемешивались.
+    /// </summary>
+    private void HandleNewsOpen(ClientSession session, string[] parts)
+    {
+        if (!session.SupportsDetails)
+        {
+            Log.Add("СИСТЕМА", $"{session.Tag}: NEWS_OPEN от клиента без поддержки деталей проигнорирован");
+            return;
+        }
+
+        var id = parts.Length > 1 ? parts[1].Trim() : string.Empty;
+        var pageText = parts.Length > 2 ? parts[2] : null;
+        if (!NewsIdPattern.IsMatch(id) || !Protocol.TryParseInt(pageText, out var page) || page < 0)
+        {
+            Log.Add("СИСТЕМА", $"{session.Tag}: некорректный NEWS_OPEN (id или страница)");
+            session.Send(Protocol.NewsTextBegin(id, 0, 0, ArticleReader.KindNone));
+            session.Send(Protocol.NewsTextEnd);
+            return;
+        }
+
+        var item = Rss.Items.FirstOrDefault(candidate => string.Equals(candidate.Id, id, StringComparison.OrdinalIgnoreCase));
+        var (generation, token) = session.BeginNewsOpen();
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var result = await Articles.GetPageAsync(id, item, page, token).ConfigureAwait(false);
+
+                // Весь блок NEWS_TEXT_BEGIN…END отправляется под общим замком сессии и
+                // только если поколение не заменено новым запросом: кадры не перемешаются.
+                await session.SendNewsOpenAsync(generation, (send) =>
+                {
+                    send(Protocol.NewsTextBegin(result.Id, result.Page, result.TotalPages, result.Kind));
+                    foreach (var line in result.Lines)
+                    {
+                        send(Protocol.NewsTextLine(line));
+                    }
+
+                    send(Protocol.NewsTextEnd);
+                }).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // прежний запрос отменён новым NEWS_OPEN той же сессии
+            }
+            catch (Exception ex)
+            {
+                Log.Add("СИСТЕМА", $"{session.Tag}: ошибка чтения статьи — {ex.GetType().Name}");
+                await session.SendNewsOpenAsync(generation, (send) =>
+                {
+                    send(Protocol.NewsTextBegin(id, page, 0, ArticleReader.KindNone));
+                    send(Protocol.NewsTextEnd);
+                }).ConfigureAwait(false);
+            }
+        });
+    }
+
+    /// <summary>
+    /// ALARM_SET|&lt;HHMM&gt;|&lt;0/1&gt; — настройка будильника с планшета (только клиенты 105+).
+    /// Время обязательно даже при выключении; хост отвечает ALARM_SET_ACK и при успехе
+    /// рассылает обычное состояние будильника (ALARM/TIME) с сохранением в настройках.
+    /// </summary>
+    private void HandleAlarmSet(ClientSession session, string[] parts)
+    {
+        if (!session.SupportsDetails)
+        {
+            Log.Add("СИСТЕМА", $"{session.Tag}: ALARM_SET от клиента без поддержки деталей проигнорирован");
+            return;
+        }
+
+        if (parts.Length < 3 ||
+            !Protocol.TryParseAlarmText(parts[1], out var time) ||
+            !Protocol.TryParseInt(parts[2], out var enabled) ||
+            enabled is not (0 or 1))
+        {
+            Log.Add("СИСТЕМА", $"{session.Tag}: некорректный ALARM_SET «{(parts.Length > 1 ? parts[1] : string.Empty)}»");
+            session.Send(Protocol.AlarmSetAck(false));
+            return;
+        }
+
+        Alarm.Set(time, enabled == 1);
+        session.Send(Protocol.AlarmSetAck(true));
+        Log.Add("СИСТЕМА",
+            $"{session.Tag}: будильник установлен с планшета на {Alarm.DisplayTime}, включён: {(enabled == 1 ? "да" : "нет")}");
     }
 
     // ----- Передача файлов (FILE_SEND / FILE_RESULT с планшета) -----

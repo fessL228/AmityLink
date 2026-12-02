@@ -36,6 +36,13 @@ public sealed class ClientSession : IDisposable
     private volatile bool _ready;
     private volatile bool _welcomeSent;
 
+    // NEWS_OPEN (клиенты 105+): на сессию выполняется один актуальный запрос чтения
+    // статьи. Новый запрос отменяет прежний (токен) и делает его ответ устаревшим
+    // (поколение), чтобы кадры NEWS_TEXT_* разных статей не перемешивались.
+    private readonly object _newsOpenGate = new();
+    private CancellationTokenSource? _newsOpenCts;
+    private int _newsOpenGeneration;
+
     public ClientSession(int id, TcpClient client, ISessionHandler handler, LogBuffer log, string? firstLine = null)
     {
         Id = id;
@@ -78,6 +85,9 @@ public sealed class ClientSession : IDisposable
     /// <summary>Клиент версии 103+ понимает передачу файлов (FILES|1, FILE_OFFER/FILE_SEND/FILE_UPLOAD/FILE_RESULT).</summary>
     public bool SupportsFiles => ClientVersion >= Protocol.ClientMinFilesVersion;
 
+    /// <summary>Клиент версии 105+ понимает детали: DETAILS|1, WX_DETAIL_*, NEWS_REF, NEWS_TEXT_*, ALARM_SET.</summary>
+    public bool SupportsDetails => ClientVersion >= Protocol.ClientMinDetailsVersion;
+
     /// <summary>Клиент прошёл HELLO и получает рассылки.</summary>
     public bool IsReady => _ready;
 
@@ -107,6 +117,38 @@ public sealed class ClientSession : IDisposable
         if (IsClosed || string.IsNullOrEmpty(line)) return;
         _log.Add("ПЕРЕДАЧА", $"{Tag}: {line}");
         _outbound.Writer.TryWrite(line);
+    }
+
+    /// <summary>
+    /// Начинает новый запрос NEWS_OPEN: отменяет прежний и возвращает поколение и токен
+    /// для этого запроса. Ответ устаревшего поколения отправлять нельзя.
+    /// </summary>
+    internal (int Generation, CancellationToken Token) BeginNewsOpen()
+    {
+        lock (_newsOpenGate)
+        {
+            _newsOpenCts?.Cancel();
+            _newsOpenCts?.Dispose();
+            _newsOpenCts = new CancellationTokenSource();
+            _newsOpenGeneration++;
+            return (_newsOpenGeneration, _newsOpenCts.Token);
+        }
+    }
+
+    /// <summary>
+    /// Отправляет весь блок NEWS_TEXT_BEGIN…END под общим замком сессии, только если
+    /// поколение актуально. Пока блок пишется, новый BeginNewsOpen ждёт замка, поэтому
+    /// кадры разных запросов не перемешиваются, а устаревший блок не отправляется.
+    /// </summary>
+    internal Task SendNewsOpenAsync(int generation, Action<Action<string>> sender)
+    {
+        lock (_newsOpenGate)
+        {
+            if (generation != _newsOpenGeneration) return Task.CompletedTask;
+            sender(Send);
+        }
+
+        return Task.CompletedTask;
     }
 
     public void Close()

@@ -642,6 +642,302 @@ static void test_note_result(AmityState *s)
     eq_int(rc, AMITY_LINE_BAD, "NOTE_RESULT bad id rc");
 }
 
+/* ---------- детали (хост v105) ---------- */
+
+/* DETAILS|1 включает детальные страницы; без него WX_DETAIL_* и NEWS_TEXT_*
+   мимо, ALARM_SET_ACK применяется всегда (правка локальна). */
+static void test_details_gating(AmityState *s)
+{
+    int rc, flags;
+
+    fresh(s);
+    rc = feed(s, "DETAILS|1");
+    eq_int(rc, AMITY_LINE_OK, "DETAILS rc");
+    eq_int(s->detailsOn, 1, "DETAILS on");
+    flags = proto_take_flags();
+    eq_int(flags & AMITY_PF_DETAILS, AMITY_PF_DETAILS, "DETAILS flag");
+
+    rc = feed(s, "DETAILS|0");
+    eq_int(rc, AMITY_LINE_BAD, "DETAILS bad value rc");
+    rc = feed(s, "DETAILS|2");
+    eq_int(rc, AMITY_LINE_BAD, "DETAILS 2 rc");
+    eq_int(s->detailsOn, 1, "DETAILS stays on after bad");
+
+    /* без DETAILS|1 каскады деталей игнорируются, состояние не трогают */
+    fresh(s);
+    rc = feed(s, "WX_DETAIL_BEGIN|8");
+    eq_int(rc, AMITY_LINE_OK, "WX_DETAIL_BEGIN without details rc");
+    eq_int(proto_take_flags(), 0, "WX_DETAIL_BEGIN no flags without details");
+    rc = feed(s, "WX_SLOT|0|6|-5|61");
+    eq_int(rc, AMITY_LINE_OK, "WX_SLOT without details rc");
+    rc = feed(s, "WX_DETAIL_END");
+    eq_int(rc, AMITY_LINE_OK, "WX_DETAIL_END without details rc");
+    eq_int(s->wxDetailValid, 0, "WX_DETAIL_END without details not applied");
+
+    rc = feed(s, "NEWS_TEXT_BEGIN|00112233445566778899aabbccddeeff|0|2|full");
+    eq_int(rc, AMITY_LINE_OK, "NEWS_TEXT_BEGIN without details rc");
+    rc = feed(s, "NEWS_TEXT_LINE|hello");
+    eq_int(rc, AMITY_LINE_OK, "NEWS_TEXT_LINE without details rc");
+    rc = feed(s, "NEWS_TEXT_END");
+    eq_int(rc, AMITY_LINE_OK, "NEWS_TEXT_END without details rc");
+    eq_int(s->newsReaderPages, 0, "NEWS_TEXT without details not applied");
+    eq_int(proto_take_flags(), 0, "NEWS_TEXT no flags without details");
+
+    /* ALARM_SET_ACK применяется и без DETAILS: escrow локальный */
+    s->alarmDirty = 1;
+    s->alarmSyncState = 2;
+    rc = feed(s, "ALARM_SET_ACK|ok");
+    eq_int(rc, AMITY_LINE_OK, "ALARM_SET_ACK without details rc");
+    eq_int(s->alarmDirty, 0, "ALARM_SET_ACK without details clears escrow");
+    flags = proto_take_flags();
+    eq_int(flags & AMITY_PF_ALARM_ACK, AMITY_PF_ALARM_ACK, "ALARM_ACK flag no details");
+}
+
+/* WX_SLOT: слоты встают по своей позиции (day*4 + hour/6), а не в порядке
+   прибытия; частичный набор из хоста не сдвигает соседей. */
+static void test_wx_slots(AmityState *s)
+{
+    int rc;
+
+    fresh(s);
+    feed(s, "DETAILS|1");
+    proto_take_flags();
+    rc = feed(s, "WX_DETAIL_BEGIN|8");
+    eq_int(rc, AMITY_LINE_OK, "WX_DETAIL_BEGIN rc");
+
+    /* сначала завтра 18:00, потом сегодня 0:00 — позиции не зависят от
+       порядка строк в каскаде */
+    feed(s, "WX_SLOT|1|18|12|3");
+    feed(s, "WX_SLOT|0|0|-2|45");
+    feed(s, "WX_SLOT|0|12|5|61");
+    feed(s, "WX_SLOT|1|6|9|80");
+    rc = feed(s, "WX_DETAIL_END");
+    eq_int(rc, AMITY_LINE_OK, "WX_DETAIL_END rc");
+    eq_int(s->wxDetailValid, 1, "WX_DETAIL_END valid");
+    eq_int(s->wxDetailLoading, 0, "WX_DETAIL_END loading off");
+
+    eq_int(s->wxSlots[0].valid, 1, "slot today 0 valid");
+    eq_int(s->wxSlots[0].hour, 0, "slot today 0 hour");
+    eq_int(s->wxSlots[0].tempC, -2, "slot today 0 temp");
+    eq_int(s->wxSlots[0].wmo, 45, "slot today 0 wmo");
+    eq_int(s->wxSlots[1].valid, 0, "slot today 6 empty");
+    eq_int(s->wxSlots[2].valid, 1, "slot today 12 valid");
+    eq_int(s->wxSlots[2].wmo, 61, "slot today 12 wmo");
+    eq_int(s->wxSlots[3].valid, 0, "slot today 18 empty");
+    eq_int(s->wxSlots[4].valid, 0, "slot tomorrow 0 empty");
+    eq_int(s->wxSlots[5].valid, 1, "slot tomorrow 6 valid");
+    eq_int(s->wxSlots[5].tempC, 9, "slot tomorrow 6 temp");
+    eq_int(s->wxSlots[5].wmo, 80, "slot tomorrow 6 wmo");
+    eq_int(s->wxSlots[7].valid, 1, "slot tomorrow 18 valid");
+    eq_int(s->wxSlots[7].hour, 18, "slot tomorrow 18 hour");
+    eq_int(s->wxSlots[7].wmo, 3, "slot tomorrow 18 wmo");
+    eq_int(proto_take_flags() & AMITY_PF_WX_DETAIL, AMITY_PF_WX_DETAIL,
+           "WX_DETAIL flag");
+
+    /* неверные поля слота (внутри каскада; вне каскада слоты молча
+       игнорируются) */
+    feed(s, "WX_DETAIL_BEGIN|8");
+    rc = feed(s, "WX_SLOT|2|0|0|0");
+    eq_int(rc, AMITY_LINE_BAD, "WX_SLOT bad day rc");
+    rc = feed(s, "WX_SLOT|0|3|0|0");
+    eq_int(rc, AMITY_LINE_BAD, "WX_SLOT bad hour rc");
+    rc = feed(s, "WX_SLOT|0|0|100|0");
+    eq_int(rc, AMITY_LINE_BAD, "WX_SLOT bad temp rc");
+    rc = feed(s, "WX_SLOT|0|0|0|100");
+    eq_int(rc, AMITY_LINE_BAD, "WX_SLOT bad wmo rc");
+    feed(s, "WX_DETAIL_END");
+
+    /* ноль слотов = нет прогноза, валидный набор сбрасывает старый */
+    feed(s, "WX_DETAIL_BEGIN|0");
+    rc = feed(s, "WX_DETAIL_END");
+    eq_int(rc, AMITY_LINE_OK, "WX_DETAIL_END zero rc");
+    eq_int(s->wxDetailValid, 1, "WX_DETAIL zero still valid batch");
+    eq_int(s->wxSlots[0].valid, 0, "WX_DETAIL zero clears slots");
+}
+
+/* NEWS_REF: id строки ленты в каскаде NEWS_BEGIN/END. */
+static void test_news_ref(AmityState *s)
+{
+    int rc;
+
+    fresh(s);
+    rc = feed(s, "NEWS_REF|0|00112233445566778899aabbccddeeff");
+    eq_int(rc, AMITY_LINE_OK, "NEWS_REF outside staging rc");
+    eq_int(s->newsId[0][0], 0, "NEWS_REF outside staging ignored");
+
+    feed(s, "NEWS_BEGIN");
+    feed(s, "NEWS_REF|1|ffeeddccbbaa99887766554433221100");
+    feed(s, "NEWS_ITEM|\xc2\xe5\xf1\xf2\xe8|Habr|09:20");
+    feed(s, "NEWS_REF|0|00112233445566778899aabbccddeeff");
+    feed(s, "NEWS_ITEM|\xd1\xf1\xfb\xeb\xea\xe0|3DNews|");
+    feed(s, "NEWS_REF|5|0123456789abcdef0123456789abcdef");
+    rc = feed(s, "NEWS_END");
+    eq_int(rc, AMITY_LINE_OK, "NEWS_REF cascade END rc");
+    eq_str(s->newsId[0], "00112233445566778899aabbccddeeff", "NEWS_REF id row 0");
+    eq_str(s->newsId[1], "ffeeddccbbaa99887766554433221100", "NEWS_REF id row 1");
+    eq_str(s->newsId[2], "", "NEWS_REF id beyond items dropped");
+    eq_int(s->newsCount, 2, "NEWS_REF cascade count");
+
+    /* REF с неверным номером или не hex */
+    feed(s, "NEWS_BEGIN");
+    rc = feed(s, "NEWS_REF|12|00112233445566778899aabbccddeeff");
+    eq_int(rc, AMITY_LINE_BAD, "NEWS_REF bad row rc");
+    rc = feed(s, "NEWS_REF|0|zz");
+    eq_int(rc, AMITY_LINE_BAD, "NEWS_REF bad id rc");
+}
+
+/* NEWS_TEXT: страница с нуля на проводе, с единицы на экране; ответ на
+   чужой запрос молча отбрасывается; none/ноль страниц — текст недоступен. */
+static void test_news_text(AmityState *s)
+{
+    int rc;
+
+    fresh(s);
+    feed(s, "DETAILS|1");
+    proto_take_flags();
+    strcpy(s->newsReaderId, "00112233445566778899aabbccddeeff");
+    s->newsReaderPage = 0;
+    s->newsReaderPages = 0;
+    s->newsReaderLoading = 1;
+
+    rc = feed(s, "NEWS_TEXT_BEGIN|00112233445566778899aabbccddeeff|1|3|full");
+    eq_int(rc, AMITY_LINE_OK, "NEWS_TEXT_BEGIN rc");
+    feed(s, "NEWS_TEXT_LINE|\xcf\xe5\xf0\xe2\xe0\xff \xf1\xf2\xf0\xee\xea\xe0");
+    feed(s, "NEWS_TEXT_LINE|\x92\xf2\xee\xf0\xe0\xff \xf1\xf2\xf0\xee\xea\xe0");
+    rc = feed(s, "NEWS_TEXT_END");
+    eq_int(rc, AMITY_LINE_OK, "NEWS_TEXT_END rc");
+    eq_int(s->newsReaderPage, 2, "NEWS_TEXT page 1-based");
+    eq_int(s->newsReaderPages, 3, "NEWS_TEXT total pages");
+    eq_int(s->newsReaderKind, 2, "NEWS_TEXT kind full");
+    eq_int(s->newsReaderCount, 2, "NEWS_TEXT line count");
+    eq_str(s->newsReaderLines[0], "\xcf\xe5\xf0\xe2\xe0\xff \xf1\xf2\xf0\xee\xea\xe0",
+           "NEWS_TEXT line 0");
+    eq_int(s->newsReaderLoading, 0, "NEWS_TEXT loading off");
+    eq_int(proto_take_flags() & AMITY_PF_NEWS_TEXT, AMITY_PF_NEWS_TEXT,
+           "NEWS_TEXT flag");
+
+    /* ответ на чужой id (пользователь успел открыть другую новость) мимо */
+    s->newsReaderPage = 1;
+    s->newsReaderLoading = 1;
+    feed(s, "NEWS_TEXT_BEGIN|ffeeddccbbaa99887766554433221100|0|2|summary");
+    feed(s, "NEWS_TEXT_LINE|other article");
+    feed(s, "NEWS_TEXT_END");
+    eq_int(s->newsReaderPage, 1, "NEWS_TEXT foreign id keeps page");
+    eq_int(s->newsReaderPages, 3, "NEWS_TEXT foreign id keeps pages");
+    eq_int(s->newsReaderLoading, 1, "NEWS_TEXT foreign id keeps loading");
+    eq_int(proto_take_flags(), 0, "NEWS_TEXT foreign id no flags");
+
+    /* kind none / ноль страниц: текст недоступен, страница не читается */
+    feed(s, "NEWS_TEXT_BEGIN|00112233445566778899aabbccddeeff|0|0|none");
+    feed(s, "NEWS_TEXT_END");
+    eq_int(s->newsReaderPage, 1, "NEWS_TEXT none page 1");
+    eq_int(s->newsReaderPages, 0, "NEWS_TEXT none no pages");
+    eq_int(s->newsReaderKind, 0, "NEWS_TEXT none kind");
+    eq_int(s->newsReaderLoading, 0, "NEWS_TEXT none loading off");
+
+    /* неверные поля */
+    rc = feed(s, "NEWS_TEXT_BEGIN|zz|0|1|full");
+    eq_int(rc, AMITY_LINE_BAD, "NEWS_TEXT_BEGIN bad id rc");
+    rc = feed(s, "NEWS_TEXT_BEGIN|00112233445566778899aabbccddeeff|-1|1|full");
+    eq_int(rc, AMITY_LINE_BAD, "NEWS_TEXT_BEGIN negative page rc");
+    rc = feed(s, "NEWS_TEXT_BEGIN|00112233445566778899aabbccddeeff|0|1|long");
+    eq_int(rc, AMITY_LINE_BAD, "NEWS_TEXT_BEGIN bad kind rc");
+}
+
+/* ALARM_SET_ACK: ok снимает escrow только для текущих значений; старый ACK
+   не зачищает свежую правку (resend); error держит escrow без немедленного
+   повтора.  Пока escrow жив, TIME/ALARM применяют часы, но не правят
+   будильник — «первая синхронизация часов» не блокируется правкой. */
+static void test_alarm_set_ack(AmityState *s)
+{
+    int rc, flags;
+
+    /* ok на текущие значения: escrow снят, отправка завершена */
+    fresh(s);
+    s->alarmDirty = 1;
+    s->alarmSyncState = 2;
+    s->alarmInFlight = 1;
+    s->alarmResend = 0;
+    s->alarmHour = 7; s->alarmMin = 30; s->alarmEnabled = 1;
+    s->alarmSentHour = 7; s->alarmSentMin = 30; s->alarmSentEnabled = 1;
+    rc = feed(s, "ALARM_SET_ACK|ok");
+    eq_int(rc, AMITY_LINE_OK, "ACK ok rc");
+    eq_int(s->alarmDirty, 0, "ACK ok clears escrow");
+    eq_int(s->alarmSyncState, 0, "ACK ok sync state");
+    eq_int(s->alarmInFlight, 0, "ACK ok not in flight");
+    eq_int(s->alarmResend, 0, "ACK ok no resend");
+    flags = proto_take_flags();
+    eq_int(flags & AMITY_PF_ALARM_ACK, AMITY_PF_ALARM_ACK, "ACK ok flag");
+
+    /* ok на устаревшие значения (правка новее ушедшей): escrow держится,
+       resend поднят для повторной отправки */
+    fresh(s);
+    s->alarmDirty = 1;
+    s->alarmSyncState = 2;
+    s->alarmInFlight = 1;
+    s->alarmResend = 0;
+    s->alarmHour = 8; s->alarmMin = 15; s->alarmEnabled = 0;
+    s->alarmSentHour = 7; s->alarmSentMin = 30; s->alarmSentEnabled = 1;
+    rc = feed(s, "ALARM_SET_ACK|ok");
+    eq_int(rc, AMITY_LINE_OK, "ACK stale ok rc");
+    eq_int(s->alarmDirty, 1, "ACK stale ok keeps escrow");
+    eq_int(s->alarmSyncState, 1, "ACK stale ok needs resend");
+    eq_int(s->alarmResend, 1, "ACK stale ok resend set");
+    eq_int(s->alarmInFlight, 0, "ACK stale ok not in flight");
+    eq_int(proto_take_flags() & AMITY_PF_ALARM_ACK, AMITY_PF_ALARM_ACK,
+           "ACK stale ok flag");
+
+    /* error: escrow держится, немедленного повтора нет (ждём DETAILS|1) */
+    fresh(s);
+    s->alarmDirty = 1;
+    s->alarmSyncState = 2;
+    s->alarmInFlight = 1;
+    s->alarmResend = 0;
+    s->alarmHour = 7; s->alarmMin = 30; s->alarmEnabled = 1;
+    s->alarmSentHour = 7; s->alarmSentMin = 30; s->alarmSentEnabled = 1;
+    rc = feed(s, "ALARM_SET_ACK|error");
+    eq_int(rc, AMITY_LINE_OK, "ACK error rc");
+    eq_int(s->alarmDirty, 1, "ACK error keeps escrow");
+    eq_int(s->alarmSyncState, 1, "ACK error sync state");
+    eq_int(s->alarmResend, 0, "ACK error no immediate resend");
+    eq_int(s->alarmInFlight, 0, "ACK error not in flight");
+
+    /* мусор в статусе */
+    rc = feed(s, "ALARM_SET_ACK|maybe");
+    eq_int(rc, AMITY_LINE_BAD, "ACK bad status rc");
+
+    /* правка (escrow) не блокирует первую синхронизацию часов: TIME ставит
+       часы, но настройки будильника не применяет, пока ACK не пришёл */
+    fresh(s);
+    s->alarmDirty = 1;
+    s->alarmHour = 8; s->alarmMin = 15; s->alarmEnabled = 1;
+    s->alarmSentHour = 7; s->alarmSentMin = 30; s->alarmSentEnabled = 1;
+    rc = feed(s, "TIME|1542100000|180|0730|1");
+    eq_int(rc, AMITY_LINE_OK, "TIME during escrow rc");
+    eq_int(proto_clock_synced(), 1, "TIME during escrow syncs clock");
+    eq_int(s->syncTime, 1, "TIME during escrow sync flag");
+    eq_i64(s->localSeconds, (__int64)1542100000 + 180 * 60,
+           "TIME during escrow localSeconds");
+    eq_int(s->alarmHour, 8, "TIME during escrow keeps edit hour");
+    eq_int(s->alarmMin, 15, "TIME during escrow keeps edit min");
+    eq_int(s->alarmDirty, 1, "TIME during escrow keeps dirty");
+
+    /* ACK на старые ушедшие значения (7:30), пока правка новее (8:15):
+       escrow держится, resend поднят — main.cpp пошлёт текущие снова */
+    feed(s, "ALARM_SET_ACK|ok");
+    eq_int(s->alarmDirty, 1, "ACK stale after TIME keeps escrow");
+    eq_int(s->alarmResend, 1, "ACK stale after TIME keeps resend");
+
+    /* повторная отправка текущих значений (sent=8:15): её ACK снимает escrow */
+    s->alarmSentHour = 8; s->alarmSentMin = 15; s->alarmSentEnabled = 1;
+    feed(s, "ALARM_SET_ACK|ok");
+    eq_int(s->alarmDirty, 0, "ACK clears dirty after escrow");
+    eq_int(s->alarmResend, 0, "ACK matching values no resend");
+    rc = feed(s, "ALARM|1542100000|180|0600|2026|12|1");
+    eq_int(rc, AMITY_LINE_OK, "ALARM after escrow rc");
+    eq_int(s->alarmHour, 6, "ALARM after escrow applied");
+}
+
 /* ---------- ошибки ---------- */
 
 static void test_errors(AmityState *s)
@@ -921,6 +1217,11 @@ int main(void)
     test_cal_events(&st);
     test_note_result(&st);
     test_files(&st);
+    test_details_gating(&st);
+    test_wx_slots(&st);
+    test_news_ref(&st);
+    test_news_text(&st);
+    test_alarm_set_ack(&st);
     test_errors(&st);
     test_dates();
 

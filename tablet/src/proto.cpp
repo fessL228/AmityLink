@@ -30,6 +30,23 @@ static AmityNewsItem sNewsStage[AMITY_MAX_NEWS];
 static int  sNewsStageCount;
 static int  sNewsStaging;
 
+/* v105: id строк ленты (NEWS_REF) в каскаде новостей; каскад прогноза по
+   часам (WX_DETAIL_BEGIN/WX_SLOT/WX_DETAIL_END); каскад текста новости
+   (NEWS_TEXT_BEGIN/LINE/END).  Все три вводятся в состояние атомарно на
+   закрывающем END, чтобы обрыв посреди каскада не портил экран. */
+static char  sNewsIdStage[AMITY_MAX_NEWS][33];
+static AmityWxSlot sWxStage[AMITY_MAX_WX_SLOTS];
+static int   sWxStageCount;
+static int   sWxStageTotal;
+static int   sWxStaging;
+static int   sNewsTextStaging;
+static int   sNewsTextStageCount;
+static char  sNewsTextStageId[33];
+static int   sNewsTextStagePage;
+static int   sNewsTextStagePages;
+static int   sNewsTextStageKind;
+static char  sNewsTextStageLines[AMITY_MAX_NEWS_TEXT][80];
+
 /* ---------- короткие строки ---------- */
 
 static void set_str(char *dst, int cap, const char *src)
@@ -164,6 +181,13 @@ void proto_reset(AmityState *s)
     sClockLocked = 0;                /* первый корректный TIME за запуск снова ставит часы */
     sNewsStageCount = 0;
     sNewsStaging = 0;
+    memset(sNewsIdStage, 0, sizeof sNewsIdStage);
+    sWxStageCount = 0;
+    sWxStageTotal = 0;
+    sWxStaging = 0;
+    sNewsTextStaging = 0;
+    sNewsTextStageCount = 0;
+    sNewsTextStageId[0] = 0;
     if (!s) return;
     s->macroResult = -1;
     s->macroResultId = 0;
@@ -172,6 +196,28 @@ void proto_reset(AmityState *s)
     s->noteResult = -1;
     s->noteResultId = 0;
     s->filesOn = 0;                           /* FILES|1 заново согласуем */
+    s->detailsOn = 0;                         /* DETAILS|1 заново согласуем */
+    s->wxDetailValid = 0;
+    s->wxDetailLoading = 0;
+    s->wxDetailReqTick = 0;
+    s->newsReaderPage = 0;
+    s->newsReaderPages = 0;
+    s->newsReaderKind = 0;
+    s->newsReaderLoading = 0;
+    s->newsReaderReqTick = 0;
+    s->newsReaderCount = 0;
+    s->newsReaderId[0] = 0;
+    s->newsReaderRow = -1;
+    s->newsReaderTitle[0] = 0;
+    s->alarmEditActive = 0;
+    s->alarmEditHour = 0;
+    s->alarmEditMin = 0;
+    s->alarmEditEnabled = 0;
+    s->alarmSentHour = 0;
+    s->alarmSentMin = 0;
+    s->alarmSentEnabled = 0;
+    s->alarmInFlight = 0;
+    s->alarmResend = 0;
     s->offerKind = 0;
     s->offerToken[0] = 0;
     s->offerName[0] = 0;
@@ -389,12 +435,18 @@ static int cmd_time(AmityState *s, Cursor *c)
     if (r < 0) return AMITY_LINE_BAD;
     if (r == 1) alarmOn = (enabled != 0) ? 1 : 0;
 
-    /* будильник применяется всегда, даже когда часы уже исправлены */
-    if (s->alarmEnabled != alarmOn || s->alarmHour != hh || s->alarmMin != mi)
-        sFlags |= AMITY_PF_SAVE_ALARM;
-    s->alarmEnabled = alarmOn;
-    s->alarmHour = hh;
-    s->alarmMin = mi;
+    /* будильник применяется всегда, даже когда часы уже исправлены; но не
+       поверх незавершённой правки редактора (alarmEditActive) и не раньше
+       ALARM_SET_ACK|ok или переподключения (alarmDirty): свежий snapshot
+       не должен затирать правку пользователя (хост v105).  Часы при этом
+       ставятся как обычно. */
+    if (!s->alarmEditActive && !s->alarmDirty) {
+        if (s->alarmEnabled != alarmOn || s->alarmHour != hh || s->alarmMin != mi)
+            sFlags |= AMITY_PF_SAVE_ALARM;
+        s->alarmEnabled = alarmOn;
+        s->alarmHour = hh;
+        s->alarmMin = mi;
+    }
 
     if (!sClockLocked) {
         /* первый корректный TIME за запуск ставит часы и фиксирует смещение;
@@ -438,16 +490,18 @@ static int cmd_alarm(AmityState *s, Cursor *c)
     if (r == 1) alarmOn = 1;
 
     /* ALARM никогда не ставит часы: синхронизация — только от первого
-       корректного TIME за запуск.  Настройки будильника применены выше. */
+       корректного TIME за запуск.  Настройки будильника применены выше —
+       но не поверх незавершённой правки (alarmEditActive/alarmDirty). */
+    if (!s->alarmEditActive && !s->alarmDirty) {
+        s->alarmEnabled = alarmOn;
+        s->alarmHour = hh;
+        s->alarmMin = mi;
+        s->alarmDateY = (int)y;
+        s->alarmDateM = (int)m;
+        s->alarmDateD = (int)d;
 
-    s->alarmEnabled = alarmOn;
-    s->alarmHour = hh;
-    s->alarmMin = mi;
-    s->alarmDateY = (int)y;
-    s->alarmDateM = (int)m;
-    s->alarmDateD = (int)d;
-
-    sFlags |= AMITY_PF_SAVE_ALARM;
+        sFlags |= AMITY_PF_SAVE_ALARM;
+    }
     return AMITY_LINE_OK;
 }
 
@@ -855,18 +909,242 @@ static int cmd_news_item(Cursor *c)
     return AMITY_LINE_OK;
 }
 
+/* NEWS_REF|<row>|<32 hex id> — id строки ленты (хост v105), в том же
+   каскаде NEWS_BEGIN/END.  Открывает чтение новости NEWS_OPEN|<id>|<page>. */
+static int cmd_news_ref(Cursor *c)
+{
+    char a[16], id[40];
+    long row;
+
+    if (!sNewsStaging) return AMITY_LINE_OK;   /* вне каскада — игнорируем */
+
+    NEED_FIELD(c, a);
+    NEED_FIELD(c, id);
+    if (!parse_num(a, &row)) return AMITY_LINE_BAD;
+    if (row < 0 || row >= AMITY_MAX_NEWS) return AMITY_LINE_BAD;
+    if (!is_hex(id, 32)) return AMITY_LINE_BAD;
+    set_str(sNewsIdStage[(int)row], 33, id);
+    return AMITY_LINE_OK;
+}
+
 /* NEWS_END — атомарный ввод каскада в состояние. */
 static int cmd_news_end(AmityState *s)
 {
     int i;
 
     if (sNewsStaging) {
-        for (i = 0; i < sNewsStageCount && i < AMITY_MAX_NEWS; i++)
+        for (i = 0; i < sNewsStageCount && i < AMITY_MAX_NEWS; i++) {
             s->news[i] = sNewsStage[i];
+            set_str(s->newsId[i], 33, sNewsIdStage[i]);
+        }
         s->newsCount = sNewsStageCount;
         sNewsStaging = 0;
         sNewsStageCount = 0;
     }
+    return AMITY_LINE_OK;
+}
+
+/* DETAILS|1 — согласование детальных страниц (хост v105).  Клиент шлёт
+   DETAILS|1 после WELCOME; хост отвечает тем же DETAILS|1 только клиентам
+   >= 105, и только тогда клиент открывает прогноз по часам, чтение новостей
+   и шлёт ALARM_SET.  Обрыв соединения сбрасывает признак (main.cpp). */
+static int cmd_details(AmityState *s, Cursor *c)
+{
+    char a[16];
+    long v;
+
+    NEED_FIELD(c, a);
+    if (!parse_num(a, &v)) return AMITY_LINE_BAD;
+    if (v != 1) return AMITY_LINE_BAD;
+    s->detailsOn = 1;
+    sFlags |= AMITY_PF_DETAILS;
+    return AMITY_LINE_OK;
+}
+
+/* WX_DETAIL_BEGIN|<count 0..8> — начать каскад прогноза по часам.  Слоты
+   входят в состояние целиком на WX_DETAIL_END. */
+static int cmd_wx_detail_begin(AmityState *s, Cursor *c)
+{
+    char a[16];
+    long n;
+    int i;
+
+    if (!s->detailsOn) return AMITY_LINE_OK;   /* согласования не было — мимо */
+    NEED_FIELD(c, a);
+    if (!parse_num(a, &n)) return AMITY_LINE_BAD;
+    if (n < 0 || n > AMITY_MAX_WX_SLOTS) return AMITY_LINE_BAD;
+    sWxStageTotal = (int)n;
+    sWxStageCount = 0;
+    sWxStaging = 1;
+    for (i = 0; i < AMITY_MAX_WX_SLOTS; i++) {
+        sWxStage[i].valid = 0;
+        sWxStage[i].day = 0;
+        sWxStage[i].hour = 0;
+        sWxStage[i].tempC = 0;
+        sWxStage[i].wmo = 0;
+    }
+    return AMITY_LINE_OK;
+}
+
+/* WX_SLOT|<day 0|1>|<hour 0|6|12|18>|<C>|<WMO>
+   Слот кладётся по своей позиции (day*4 + hour/6), а не в порядке
+   прибытия: частичный набор из хоста всё равно встанет на свои места. */
+static int cmd_wx_slot(AmityState *s, Cursor *c)
+{
+    char d[16], h[16], t[16], w[16];
+    long day, hour, temp, wmo;
+    AmityWxSlot *slot;
+
+    if (!s->detailsOn) return AMITY_LINE_OK;
+    if (!sWxStaging) return AMITY_LINE_OK;      /* вне каскада — игнорируем */
+    NEED_FIELD(c, d);
+    NEED_FIELD(c, h);
+    NEED_FIELD(c, t);
+    NEED_FIELD(c, w);
+    if (!parse_num(d, &day) || !parse_num(h, &hour)) return AMITY_LINE_BAD;
+    if (!parse_num(t, &temp)) return AMITY_LINE_BAD;
+    if (!parse_num(w, &wmo)) return AMITY_LINE_BAD;
+    if (day != 0 && day != 1) return AMITY_LINE_BAD;
+    if (hour != 0 && hour != 6 && hour != 12 && hour != 18) return AMITY_LINE_BAD;
+    if (temp < -99 || temp > 99) return AMITY_LINE_BAD;
+    if (wmo < 0 || wmo > 99) return AMITY_LINE_BAD;
+    slot = &sWxStage[day * 4 + hour / 6];
+    if (!slot->valid) sWxStageCount++;          /* уникальных слотов в наборе */
+    slot->valid = 1;
+    slot->day = (int)day;
+    slot->hour = (int)hour;
+    slot->tempC = (int)temp;
+    slot->wmo = (int)wmo;
+    return AMITY_LINE_OK;
+}
+
+/* WX_DETAIL_END — атомарный ввод каскада в состояние. */
+static int cmd_wx_detail_end(AmityState *s)
+{
+    int i;
+
+    if (!s->detailsOn) return AMITY_LINE_OK;
+    if (sWxStaging) {
+        for (i = 0; i < AMITY_MAX_WX_SLOTS; i++)
+            s->wxSlots[i] = sWxStage[i];
+        s->wxDetailValid = 1;
+        s->wxDetailLoading = 0;
+        sWxStaging = 0;
+        sWxStageCount = 0;
+        sWxStageTotal = 0;
+        sFlags |= AMITY_PF_WX_DETAIL;
+    }
+    return AMITY_LINE_OK;
+}
+
+/* NEWS_TEXT_BEGIN|<id 32 hex>|<page 0-based>|<total pages>|<full|summary|none>
+   total 0 — текст недоступен (страница не читается).  Ответ на чужой
+   запрос (читатель уже перелистнул или открыл другую новость) молча
+   отбрасывается по id. */
+static int cmd_news_text_begin(AmityState *s, Cursor *c)
+{
+    char id[40], p[16], tp[16], kd[16];
+    long page, total;
+
+    if (!s->detailsOn) return AMITY_LINE_OK;
+    NEED_FIELD(c, id);
+    NEED_FIELD(c, p);
+    NEED_FIELD(c, tp);
+    NEED_FIELD(c, kd);
+    if (!is_hex(id, 32)) return AMITY_LINE_BAD;
+    if (!parse_num(p, &page) || !parse_num(tp, &total)) return AMITY_LINE_BAD;
+    if (page < 0) return AMITY_LINE_BAD;          /* страницы с нуля, как в NEWS_OPEN */
+    if (total < 0 || total > 999) return AMITY_LINE_BAD;
+    if (strcmp(kd, "full") != 0 && strcmp(kd, "summary") != 0 &&
+        strcmp(kd, "none") != 0) return AMITY_LINE_BAD;
+
+    if (s->newsReaderId[0] && strcmp(id, s->newsReaderId) != 0)
+        return AMITY_LINE_OK;                   /* ответ на чужой запрос */
+
+    set_str(sNewsTextStageId, (int)sizeof sNewsTextStageId, id);
+    sNewsTextStagePage = (int)page;             /* 0-based, как в NEWS_OPEN */
+    sNewsTextStagePages = (int)total;
+    sNewsTextStageKind = (strcmp(kd, "full") == 0) ? 2 :
+                         (strcmp(kd, "summary") == 0) ? 1 : 0;
+    sNewsTextStageCount = 0;
+    sNewsTextStaging = 1;
+    return AMITY_LINE_OK;
+}
+
+/* NEWS_TEXT_LINE|<чистый текст <=76> — строка страницы текста. */
+static int cmd_news_text_line(Cursor *c)
+{
+    char text[AMITY_MAX_FIELD + 1];
+    int r, len;
+
+    if (!sNewsTextStaging) return AMITY_LINE_OK;
+    r = rest_field(c, text, sizeof text);
+    if (r < 0) return AMITY_LINE_FIELD_LONG;
+    if (r == 0) text[0] = 0;
+    len = (int)strlen(text);
+    if (!fits(len, 76)) return AMITY_LINE_FIELD_LONG;
+    if (sNewsTextStageCount < AMITY_MAX_NEWS_TEXT)
+        set_str(sNewsTextStageLines[sNewsTextStageCount], 80, text);
+    sNewsTextStageCount++;
+    return AMITY_LINE_OK;
+}
+
+/* NEWS_TEXT_END — атомарный ввод текста в состояние. */
+static int cmd_news_text_end(AmityState *s)
+{
+    int i;
+
+    if (!s->detailsOn) return AMITY_LINE_OK;
+    if (!sNewsTextStaging) return AMITY_LINE_OK;
+    sNewsTextStaging = 0;
+    if (!s->newsReaderId[0] || strcmp(sNewsTextStageId, s->newsReaderId) != 0)
+        return AMITY_LINE_OK;                   /* чужой ответ не применяем */
+
+    s->newsReaderPage = sNewsTextStagePage + 1;   /* wire 0-based, на экране с 1 */
+    s->newsReaderPages = sNewsTextStagePages;
+    s->newsReaderKind = sNewsTextStageKind;
+    s->newsReaderCount = sNewsTextStageCount;
+    for (i = 0; i < AMITY_MAX_NEWS_TEXT; i++)
+        set_str(s->newsReaderLines[i], 80, sNewsTextStageLines[i]);
+    s->newsReaderLoading = 0;
+    sFlags |= AMITY_PF_NEWS_TEXT;
+    return AMITY_LINE_OK;
+}
+
+/* ALARM_SET_ACK|<ok|error> — итог отправки будильника (хост v105).
+   ok снимает escrow, только если это ответ на текущие значения: свежая
+   правка, сохранённая после отправки ALARM_SET, не должна быть зачищена
+   старым ACK (alarmResend поднимает повторную отправку в main.cpp).
+   error — хост не принял правку: escrow держится, повторная отправка
+   произойдёт при следующем DETAILS|1 после переподключения (идемпотентная
+   установка тех же значений); правка не теряется и не затирается чужим
+   snapshot. */
+static int cmd_alarm_set_ack(AmityState *s, Cursor *c)
+{
+    char st[16];
+
+    NEED_FIELD(c, st);
+    s->alarmInFlight = 0;               /* отправка завершена ответом хоста */
+    if (strcmp(st, "ok") == 0) {
+        if (s->alarmSentHour == s->alarmHour &&
+            s->alarmSentMin == s->alarmMin &&
+            s->alarmSentEnabled == (s->alarmEnabled ? 1 : 0)) {
+            s->alarmSyncState = 0;
+            s->alarmDirty = 0;
+            s->alarmResend = 0;
+        } else {
+            /* ACK на устаревшие значения: правка новее ушедшей, escrow
+               держится до отправки текущих (main.cpp перешлёт по resend) */
+            s->alarmSyncState = 1;
+            s->alarmResend = 1;
+        }
+    } else if (strcmp(st, "error") == 0) {
+        s->alarmSyncState = 1;
+        s->alarmResend = 0;             /* хост не принял: не долбим, ждём DETAILS|1 */
+    } else {
+        return AMITY_LINE_BAD;
+    }
+    sFlags |= AMITY_PF_ALARM_ACK;
     return AMITY_LINE_OK;
 }
 
@@ -1038,7 +1316,16 @@ int proto_handle_line(AmityState *s, const char *line)
     if (strcmp(cmd, "WX") == 0) return cmd_wx(s, &c);
     if (strcmp(cmd, "NEWS_BEGIN") == 0) return cmd_news_begin(s);
     if (strcmp(cmd, "NEWS_ITEM") == 0) return cmd_news_item(&c);
+    if (strcmp(cmd, "NEWS_REF") == 0) return cmd_news_ref(&c);
     if (strcmp(cmd, "NEWS_END") == 0) return cmd_news_end(s);
+    if (strcmp(cmd, "DETAILS") == 0) return cmd_details(s, &c);
+    if (strcmp(cmd, "WX_DETAIL_BEGIN") == 0) return cmd_wx_detail_begin(s, &c);
+    if (strcmp(cmd, "WX_SLOT") == 0) return cmd_wx_slot(s, &c);
+    if (strcmp(cmd, "WX_DETAIL_END") == 0) return cmd_wx_detail_end(s);
+    if (strcmp(cmd, "NEWS_TEXT_BEGIN") == 0) return cmd_news_text_begin(s, &c);
+    if (strcmp(cmd, "NEWS_TEXT_LINE") == 0) return cmd_news_text_line(&c);
+    if (strcmp(cmd, "NEWS_TEXT_END") == 0) return cmd_news_text_end(s);
+    if (strcmp(cmd, "ALARM_SET_ACK") == 0) return cmd_alarm_set_ack(s, &c);
     if (strcmp(cmd, "PLAYBACK") == 0) return cmd_playback(s, &c);
     if (strcmp(cmd, "NOTE_RESULT") == 0) return cmd_note_result(s, &c);
 

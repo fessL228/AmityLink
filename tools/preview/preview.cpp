@@ -162,6 +162,67 @@ static void fill_news(AmityState *s)
     }
 }
 
+/* Детальные страницы (хост v105): прогноз по часам — 8 слотов (2 дня x 4
+   часа), раскладка по позиции day*4+hour/6, как у парсера. */
+static void fill_wx_detail(AmityState *s)
+{
+    static const struct { int day, hour, temp, wmo; } slots[8] = {
+        { 0, 0, -2, 0 },   /* сегодня 00:00, ясно */
+        { 0, 6, 1, 3 },    /* 06:00, пасмурно */
+        { 0, 12, 6, 2 },   /* 12:00, переменная облачность */
+        { 0, 18, 3, 51 },  /* 18:00, морось */
+        { 1, 0, -4, 1 },   /* завтра 00:00, преимущественно ясно */
+        { 1, 6, 0, 61 },   /* 06:00, дождь */
+        { 1, 12, 5, 71 },  /* 12:00, снег */
+        { 1, 18, 1, 95 }   /* 18:00, гроза */
+    };
+    int i;
+    s->detailsOn = 1;
+    s->wxDetailValid = 1;
+    s->wxDetailLoading = 0;
+    for (i = 0; i < 8; i++) {
+        s->wxSlots[i].valid = 1;
+        s->wxSlots[i].day = slots[i].day;
+        s->wxSlots[i].hour = slots[i].hour;
+        s->wxSlots[i].tempC = slots[i].temp;
+        s->wxSlots[i].wmo = slots[i].wmo;
+    }
+}
+
+static const char *rdr1 = "\xca\xee\xec\xef\xe0\xed\xe8\xff\x20\x41\x6d\x69\x74\x79\x20\xf0\xe0\xf1\xf1\xea\xe0\xe7\xe0\xeb\xe0\x20\xf1\xe2\xee\xe9\x20\xed\xee\xe2\xfb\xe9\x20\xea\xeb\xe8\xe5\xed\xf2\x20\xe4\xeb\xff\x20\x57\x69\x6e\x64\x6f\x77\x73\x20\x39\x35"; /* Компания Amity рассказала о своей новой клиент для Windows 95 */
+static const char *rdr2 = "\xcf\xee\xe4\xe4\xe5\xf0\xe6\xea\xe0\x20\xf2\xe5\xf5\xed\xee\xeb\xee\xe3\xe8\xe8\x20\x4d\x41\x58\x20\x28\x35\x38\x36\x29\x2c\x20\xf2\xe0\xea\x20\xf7\xf2\xee\x20\xef\xee\xe7\xe2\xee\xeb\xe8\xf2\x20\xf1\xee\xe2\xf0\xe5\xec\xe5\xed\xed\xfb\xec\x20\xf1\xe8\xf1\xf2\xe5\xec\xe0\xec"; /* Поддержка технологии MAX (586), так что позволяет современным системам */
+static const char *rdr3 = "\xca\xeb\xe8\xe5\xed\xf2\x20\xf0\xe0\xe1\xee\xf2\xe0\xe5\xf2\x20\xed\xe0\x20\xef\xeb\xe0\xed\xf8\xe5\xf2\xe5\x20\xf1\x20\xd1\x2d\xea\xee\xed\xf1\xee\xeb\xe5\xec\x20\xe8\x20\xf1\xf2\xe8\xeb\xf3\xf1\xee\xec"; /* Клиент работает на планшете с С-консолью и стилусом */
+
+/* Чтение новости: 3 страницы, полный текст, id строки из ленты. */
+static void fill_news_reader(AmityState *s)
+{
+    int i;
+    s->detailsOn = 1;
+    s->newsReaderRow = 0;
+    setstr(s->newsReaderId, sizeof(s->newsReaderId),
+           "00112233445566778899aabbccddeeff");
+    s->newsReaderPage = 2;
+    s->newsReaderPages = 3;
+    s->newsReaderKind = 2;
+    s->newsReaderLoading = 0;
+    s->newsReaderCount = 3;
+    setstr(s->newsReaderLines[0], sizeof(s->newsReaderLines[0]), rdr1);
+    setstr(s->newsReaderLines[1], sizeof(s->newsReaderLines[1]), rdr2);
+    setstr(s->newsReaderLines[2], sizeof(s->newsReaderLines[2]), rdr3);
+    for (i = 3; i < AMITY_MAX_NEWS_TEXT; i++) s->newsReaderLines[i][0] = 0;
+}
+
+/* Редактор будильника: правка живёт в alarmEdit*, статус «отправляется». */
+static void fill_alarm_edit(AmityState *s)
+{
+    s->detailsOn = 1;
+    s->alarmEditActive = 1;
+    s->alarmEditHour = 7;
+    s->alarmEditMin = 30;
+    s->alarmEditEnabled = 1;
+    s->alarmSyncState = 2;              /* «Отправка на ПК…» */
+}
+
 static void save_bmp(const char *name)
 {
     BITMAPFILEHEADER fh;
@@ -248,6 +309,52 @@ int main(void)
     st.page = AMITY_PAGE_NEWS;
     fill_news(&st);
     shoot("preview_news", &st);
+
+    /* детальные страницы (хост v105): прогноз по часам, чтение новости,
+       редактор будильника */
+    {
+        AmityState v;
+        v = st;
+        v.page = AMITY_PAGE_WX_DETAIL;
+        fill_wx_detail(&v);
+        shoot("preview_wx_detail", &v);
+        v = st;
+        v.page = AMITY_PAGE_WX_DETAIL;
+        v.detailsOn = 1;
+        v.wxDetailValid = 0;
+        v.wxDetailLoading = 1;
+        shoot("preview_wx_loading", &v);
+        v = st;
+        v.page = AMITY_PAGE_NEWS_READER;
+        fill_news_reader(&v);
+        shoot("preview_news_reader", &v);
+        /* лента обновилась под читателем: заголовок из копии, строки списка
+           больше нет — кадр проверяет, что читатель не потерял статью */
+        v = st;
+        v.page = AMITY_PAGE_NEWS_READER;
+        fill_news_reader(&v);
+        setstr(v.newsReaderTitle, sizeof(v.newsReaderTitle),
+               "\xd7\xe5\xf2\xe2\xe5\xf0\xf2\xe0\xff \xed\xee\xe2\xee\xf1\xf2\xfc");
+        v.newsCount = 0;
+        v.newsReaderRow = -1;
+        shoot("preview_news_reader_title", &v);
+        v = st;
+        v.page = AMITY_PAGE_NEWS_READER;
+        v.detailsOn = 1;
+        v.newsReaderLoading = 1;
+        v.newsReaderPages = 0;
+        v.newsReaderCount = 0;
+        shoot("preview_news_loading", &v);
+        v = st;
+        v.page = AMITY_PAGE_ALARM_EDIT;
+        fill_alarm_edit(&v);
+        shoot("preview_alarm_edit", &v);
+        v = st;
+        v.page = AMITY_PAGE_ALARM_EDIT;
+        fill_alarm_edit(&v);
+        v.lang = 1;
+        shoot("preview_alarm_edit_en", &v);
+    }
 
     st.page = AMITY_PAGE_SYSTEM;
     shoot("preview_system", &st);
@@ -754,6 +861,161 @@ int main(void)
                 } else {
                     printf("clock +1s: diff=%d px, bbox inside slot (%d..%d, %d..%d)\n",
                            diff, slotL, slotR, top, bot);
+                }
+            }
+        }
+
+        /* детальные страницы (хост v105): карточки главной, строки ленты,
+           кнопки прогноза/читателя/редактора будильника */
+        {
+            AmityState v;
+            v = st;
+            v.page = AMITY_PAGE_HOME;
+            v.detailsOn = 1;
+            struct { int x, y, expect; const char *what; } dhits[] = {
+                { 400, 150, AMITY_ACT_WX_DETAIL,     "home weather card" },
+                { 500, 150, AMITY_ACT_WX_DETAIL,     "home weather card right" },
+                { 100, 150, AMITY_ACT_ALARM_EDIT,    "home clock card" },
+                { 300, 150, AMITY_ACT_ALARM_EDIT,    "home clock card right" },
+                { 200,  90, AMITY_ACT_NONE,          "gap between cards" }
+            };
+            for (i = 0; i < (int)(sizeof(dhits) / sizeof(dhits[0])); i++) {
+                int got = amity_hit_test(&v, dhits[i].x, dhits[i].y);
+                n++;
+                if (got != dhits[i].expect) {
+                    printf("hit test FAIL %s at %d,%d: got %d want %d\n",
+                           dhits[i].what, dhits[i].x, dhits[i].y, got, dhits[i].expect);
+                    bad++;
+                }
+            }
+            /* старый хост (без DETAILS): карточка погоды не кликабельна,
+               редактор будильника (карточка часов) доступен всегда — правка
+               живёт локально, ALARM_SET уходит при DETAILS|1 */
+            v.detailsOn = 0;
+            n++;
+            if (amity_hit_test(&v, 400, 150) != AMITY_ACT_NONE) {
+                printf("hit test FAIL weather card clickable without details\n");
+                bad++;
+            }
+            n++;
+            if (amity_hit_test(&v, 100, 150) != AMITY_ACT_ALARM_EDIT) {
+                printf("hit test FAIL clock card not clickable without details\n");
+                bad++;
+            }
+        }
+
+        /* лента: строки открывают чтение только при DETAILS и id */
+        {
+            AmityState ns = st;
+            ns.page = AMITY_PAGE_NEWS;
+            fill_news(&ns);
+            ns.detailsOn = 1;
+            setstr(ns.newsId[0], sizeof(ns.newsId[0]),
+                   "00112233445566778899aabbccddeeff");
+            setstr(ns.newsId[1], sizeof(ns.newsId[1]),
+                   "ffeeddccbbaa99887766554433221100");
+            setstr(ns.newsId[2], sizeof(ns.newsId[2]),
+                   "0123456789abcdef0123456789abcdef");
+            setstr(ns.newsId[3], sizeof(ns.newsId[3]),
+                   "fedcba9876543210fedcba9876543210");
+            struct { int x, y, expect; const char *what; } nhits[] = {
+                { 300, 142, AMITY_ACT_NEWS_OPEN_FIRST + 0, "news row 1" },
+                { 300, 186, AMITY_ACT_NEWS_OPEN_FIRST + 1, "news row 2" },
+                { 300, 274, AMITY_ACT_NEWS_OPEN_FIRST + 3, "news row 4" }
+            };
+            for (i = 0; i < (int)(sizeof(nhits) / sizeof(nhits[0])); i++) {
+                int got = amity_hit_test(&ns, nhits[i].x, nhits[i].y);
+                n++;
+                if (got != nhits[i].expect) {
+                    printf("hit test FAIL %s at %d,%d: got %d want %d\n",
+                           nhits[i].what, nhits[i].x, nhits[i].y, got, nhits[i].expect);
+                    bad++;
+                }
+            }
+            /* строка без id не кликабельна */
+            ns.newsId[3][0] = 0;
+            n++;
+            if (amity_hit_test(&ns, 300, 274) != AMITY_ACT_NONE) {
+                printf("hit test FAIL news row without id clickable\n");
+                bad++;
+            }
+            /* старый хост: лента не открывает чтение */
+            ns.detailsOn = 0;
+            n++;
+            if (amity_hit_test(&ns, 300, 142) != AMITY_ACT_NONE) {
+                printf("hit test FAIL news row clickable without details\n");
+                bad++;
+            }
+        }
+
+        /* прогноз: кнопка назад */
+        {
+            AmityState wd = st;
+            wd.page = AMITY_PAGE_WX_DETAIL;
+            wd.detailsOn = 1;
+            n++;
+            if (amity_hit_test(&wd, 566, 398) != AMITY_ACT_WX_DETAIL_BACK) {
+                printf("hit test FAIL wx detail back\n");
+                bad++;
+            }
+        }
+
+        /* читатель: назад, листание по страницам */
+        {
+            AmityState rd = st;
+            rd.page = AMITY_PAGE_NEWS_READER;
+            fill_news_reader(&rd);
+            struct { int x, y, expect; const char *what; } rhits[] = {
+                {  70, 398, AMITY_ACT_NEWS_READER_BACK, "reader back" },
+                { 524, 398, AMITY_ACT_NEWS_READER_PREV, "reader prev" },
+                { 592, 398, AMITY_ACT_NEWS_READER_NEXT, "reader next" }
+            };
+            for (i = 0; i < (int)(sizeof(rhits) / sizeof(rhits[0])); i++) {
+                int got = amity_hit_test(&rd, rhits[i].x, rhits[i].y);
+                n++;
+                if (got != rhits[i].expect) {
+                    printf("hit test FAIL %s at %d,%d: got %d want %d\n",
+                           rhits[i].what, rhits[i].x, rhits[i].y, got, rhits[i].expect);
+                    bad++;
+                }
+            }
+            /* на первой странице prev недоступен */
+            rd.newsReaderPage = 1;
+            n++;
+            if (amity_hit_test(&rd, 524, 398) != AMITY_ACT_NONE) {
+                printf("hit test FAIL reader prev on first page\n");
+                bad++;
+            }
+            /* на последней странице next недоступен */
+            rd.newsReaderPage = rd.newsReaderPages;
+            n++;
+            if (amity_hit_test(&rd, 592, 398) != AMITY_ACT_NONE) {
+                printf("hit test FAIL reader next on last page\n");
+                bad++;
+            }
+        }
+
+        /* редактор будильника: столбцы часов/минут, тумблер, отмена/сохранение */
+        {
+            AmityState ae = st;
+            ae.page = AMITY_PAGE_ALARM_EDIT;
+            fill_alarm_edit(&ae);
+            struct { int x, y, expect; const char *what; } ahits[] = {
+                { 156, 142, AMITY_ACT_ALARM_EDIT_HPLUS,   "alarm H+" },
+                { 156, 178, AMITY_ACT_ALARM_EDIT_HMINUS,  "alarm H-" },
+                { 484, 142, AMITY_ACT_ALARM_EDIT_MPLUS,   "alarm M+" },
+                { 484, 178, AMITY_ACT_ALARM_EDIT_MMINUS,  "alarm M-" },
+                { 320, 211, AMITY_ACT_ALARM_EDIT_TOGGLE,  "alarm toggle" },
+                {  94, 398, AMITY_ACT_ALARM_EDIT_BACK,    "alarm cancel" },
+                { 546, 398, AMITY_ACT_ALARM_EDIT_SAVE,    "alarm save" }
+            };
+            for (i = 0; i < (int)(sizeof(ahits) / sizeof(ahits[0])); i++) {
+                int got = amity_hit_test(&ae, ahits[i].x, ahits[i].y);
+                n++;
+                if (got != ahits[i].expect) {
+                    printf("hit test FAIL %s at %d,%d: got %d want %d\n",
+                           ahits[i].what, ahits[i].x, ahits[i].y, got, ahits[i].expect);
+                    bad++;
                 }
             }
         }

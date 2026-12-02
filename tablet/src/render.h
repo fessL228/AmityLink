@@ -16,6 +16,9 @@
 #define AMITY_PAGE_CALENDAR 3
 #define AMITY_PAGE_NOTES 4
 #define AMITY_PAGE_FILES 5     /* передача файлов и обновлений (хост v103) */
+#define AMITY_PAGE_WX_DETAIL 6     /* прогноз по часам (хост v105) */
+#define AMITY_PAGE_NEWS_READER 7   /* чтение новости по страницам (хост v105) */
+#define AMITY_PAGE_ALARM_EDIT 8    /* редактор будильника (хост v105) */
 
 /* Вид входящего предложения FILE_OFFER. Числа совпадают с
    AMITY_FT_KIND_FILE / AMITY_FT_KIND_UPDATE ядра передачи. */
@@ -35,6 +38,8 @@
 #define AMITY_MAX_NEWS 12
 #define AMITY_MAX_MACROS 6
 #define AMITY_MAX_CAL_EVENTS 8    /* событий одного дня на страницу */
+#define AMITY_MAX_WX_SLOTS 8      /* слотов прогноза: 2 дня x 4 часа (хост v105) */
+#define AMITY_MAX_NEWS_TEXT 12    /* строк текста новости на страницу */
 
 #define AMITY_ACT_NONE 0
 #define AMITY_ACT_NAV_FIRST 100
@@ -72,6 +77,26 @@
 #define AMITY_ACT_FILES_ROLLBACK 807 /* откат к прежнему рабочему клиенту */
 #define AMITY_ACT_FILES_BACK    808 /* назад к прежней странице */
 
+/* Детальные страницы (хост v105): карточка погоды на главной открывает
+   прогноз, строка ленты — чтение новости, карточка часов — редактор
+   будильника.  Возврат — кнопкой «Назад», вкладки навигации не трогаются.
+   Диапазоны разнесены: NEWS_OPEN_FIRST держит до AMITY_MAX_NEWS (12)
+   значений, поэтому читатель начинается после него. */
+#define AMITY_ACT_WX_DETAIL         830 /* тап по карточке погоды */
+#define AMITY_ACT_WX_DETAIL_BACK    831
+#define AMITY_ACT_NEWS_OPEN_FIRST   840 /* + номер строки ленты (до 11) */
+#define AMITY_ACT_NEWS_READER_BACK  860
+#define AMITY_ACT_NEWS_READER_PREV  861
+#define AMITY_ACT_NEWS_READER_NEXT  862
+#define AMITY_ACT_ALARM_EDIT        870 /* тап по карточке часов */
+#define AMITY_ACT_ALARM_EDIT_BACK   871 /* отмена: закрыть редактор */
+#define AMITY_ACT_ALARM_EDIT_SAVE   872 /* сохранить и отправить на ПК */
+#define AMITY_ACT_ALARM_EDIT_HPLUS  873
+#define AMITY_ACT_ALARM_EDIT_HMINUS 874
+#define AMITY_ACT_ALARM_EDIT_MPLUS  875
+#define AMITY_ACT_ALARM_EDIT_MMINUS 876
+#define AMITY_ACT_ALARM_EDIT_TOGGLE 877 /* вкл/выкл */
+
 /* Геометрия полосы перемотки на главной (панель «Сейчас играет»).  Тот же
    модуль рисует её в render.cpp и считает позицию тапа в main.cpp, поэтому
    числа вынесены сюда. */
@@ -96,6 +121,15 @@ typedef struct {
     char label[28];             /* CP1251 */
     int icon;
 } AmityMacro;
+
+/* Слот прогноза по часам (хост v105): WX_SLOT|<day>|<hour>|<C>|<WMO>. */
+typedef struct {
+    int valid;      /* слот заполнен */
+    int day;        /* 0 — сегодня, 1 — завтра */
+    int hour;       /* 0, 6, 12, 18 */
+    int tempC;      /* целые градусы, может быть отрицательным */
+    int wmo;        /* код WMO 0..99 */
+} AmityWxSlot;
 
 typedef struct {
     int page;
@@ -133,6 +167,56 @@ typedef struct {
     int weatherValid;
     char weatherTemp[12];
     char weatherText[48];       /* CP1251 */
+
+    /* ---------- детальные страницы (хост v105) ----------
+       detailsOn — ответ хоста на DETAILS|1: только при нём карточка погоды
+       открывает прогноз и строки ленты открывают чтение.  Редактор
+       будильника доступен всегда: правка живёт локально (escrow в amity.ini),
+       ALARM_SET уходит хосту, если detailsOn и есть связь. */
+    int detailsOn;
+
+    /* Прогноз по часам: WX_DETAIL_BEGIN/SLOT/END.  Слоты — 2 дня x 4 часа
+       (0/6/12/18).  wxDetailValid — пришёл полный батч, wxDetailLoading —
+       запросили и ждём. */
+    int wxDetailValid;
+    int wxDetailLoading;
+    AmityWxSlot wxSlots[AMITY_MAX_WX_SLOTS];
+    unsigned long wxDetailReqTick;      /* GetTickCount последнего WX_DETAIL_REQ */
+
+    /* Чтение новости: NEWS_REF даёт id строки ленты (32 hex), NEWS_OPEN
+       запрашивает страницу, NEWS_TEXT_BEGIN/LINE/END приносят текст.
+       newsReaderKind: 0 — нет текста, 1 — кратко, 2 — полностью. */
+    char newsId[AMITY_MAX_NEWS][33];
+    int  newsReaderRow;             /* строка ленты, из которой открыли */
+    char newsReaderId[33];
+    int  newsReaderPage;            /* текущая страница текста (с 1) */
+    int  newsReaderPages;           /* всего страниц; 0 — текст недоступен */
+    int  newsReaderKind;
+    int  newsReaderLoading;
+    int  newsReaderCount;
+    char newsReaderLines[AMITY_MAX_NEWS_TEXT][80];
+    unsigned long newsReaderReqTick;    /* GetTickCount последнего NEWS_OPEN */
+
+    /* Заголовок новости, открытой в читатель: копия с момента открытия.
+       Лента может обновиться (NEWS_END), и newsReaderRow укажет на другую
+       статью или выйдет за список — заголовок читается из этой копии. */
+    char newsReaderTitle[96];
+
+    /* Редактор будильника: поля правки (escrow), применяются к alarm* только
+       по «Сохранить».  alarmDirty — правка сохранена, но ALARM_SET_ACK|ok
+       ещё не пришёл (входящие ALARM/TIME её не затирают).  alarmSyncState:
+       -1 — нечего показывать, 0 — отправлено, 1 — ошибка, 2 — отправляется.
+       alarmInFlight — ALARM_SET ушёл и ACK ещё не пришёл (новый не шлём,
+       отправка сериализована); alarmResend — правка новее ушедшей, её нужно
+       отправить после ACK или DETAILS|1.  alarmSent* — значения последнего
+       ушедшего ALARM_SET: старый ACK не зачищает свежую правку. */
+    int alarmEditActive;
+    int alarmEditHour, alarmEditMin, alarmEditEnabled;
+    int alarmDirty;
+    int alarmSyncState;
+    int alarmSentHour, alarmSentMin, alarmSentEnabled;
+    int alarmInFlight;
+    int alarmResend;
 
     /* PLAYBACK (хост v102): generation — номер состояния трека; все
        команды PLAYER уходят с тем же generation, чтобы хост отбрасывал
@@ -220,6 +304,15 @@ void amity_init(HDC refDc);
 void amity_shutdown(void);
 void amity_render(HDC targetDc, AmityState *s);
 int amity_hit_test(AmityState *s, int x, int y);
+
+/* Быстрая дорисовка штриха заметок в уже нарисованный кадр: чернила из
+   notes_bits() пишутся в буфер кадра только в прямоугольнике холста
+   (x0,y0)-(x1,y1) (координаты холста), затем этот прямоугольник копируется
+   в targetDc.  Полный кадр не перерисовывается — так штрих не жрёт время
+   на 486 и не роняет промежуточные WM_MOUSEMOVE.  Вызывается только на
+   странице заметок при активном штрихе; полный WM_PAINT всё равно
+   восстанавливает кадр из notes_bits(). */
+void amity_note_ink(HDC targetDc, AmityState *s, int x0, int y0, int x1, int y1);
 
 #ifdef AMITY_DEBUG
 /* Контрольный лист цифр: нужен тестовому просмотрщику, чтобы проверять
