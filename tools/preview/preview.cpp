@@ -766,6 +766,28 @@ int main(void)
                 }
             }
 
+            /* Локальный пакет можно установить до согласования FILES|1. */
+            {
+                AmityState rd = fs;
+                rd.filesOn = 0;
+                rd.updReady = 1;
+                rd.updVersion = 105;
+                struct { int x, y, expect; const char *what; } rdHits[] = {
+                    { 250, 345, AMITY_ACT_FILES_INSTALL, "files offline install" },
+                    { 380, 345, AMITY_ACT_NONE,          "files offline upload disabled" }
+                };
+                for (i = 0; i < (int)(sizeof(rdHits) / sizeof(rdHits[0])); i++) {
+                    int got = amity_hit_test(&rd, rdHits[i].x, rdHits[i].y);
+                    n++;
+                    if (got != rdHits[i].expect) {
+                        printf("hit test FAIL %s at %d,%d: got %d want %d\n",
+                               rdHits[i].what, rdHits[i].x, rdHits[i].y, got,
+                               rdHits[i].expect);
+                        bad++;
+                    }
+                }
+            }
+
             /* отправка завершена, ждём ответа ПК: только «Отправить файл» */
             {
                 AmityState pw = fs;

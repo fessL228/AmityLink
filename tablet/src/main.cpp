@@ -707,8 +707,6 @@ static void ft_cleanup_offer(void)
     gState.offerName[0] = 0;
     gState.offerSize = 0;
     gState.offerSha[0] = 0;
-    gState.updReady = 0;
-    gState.updVersion = 0;
 }
 
 static void ft_cleanup_put(void)
@@ -764,26 +762,36 @@ static void ft_ensure_inbox(void)
     CreateDirectoryA(gInboxDir, NULL);     /* уже есть — ошибка не важна */
 }
 
-/* Версия пакета обновления: .AMU, u32 LE на смещении 12 (launcher/README.md).
-   0 — файла нет или версия не читается. */
+static unsigned long ft_read_le32(const unsigned char *p)
+{
+    return (unsigned long)p[0] | ((unsigned long)p[1] << 8) |
+           ((unsigned long)p[2] << 16) | ((unsigned long)p[3] << 24);
+}
+
+/* Быстрая проверка заголовка .AMU (launcher/README.md); подпись и SHA-256
+   тела при установке проверяет загрузчик. */
 static int ft_pkg_version(void)
 {
     char path[MAX_PATH];
     HANDLE h;
-    DWORD got = 0;
-    unsigned char hdr[16];
-    unsigned long v = 0;
+    DWORD got = 0, size;
+    unsigned char hdr[24];
+    unsigned long v;
 
     if (!gAppDir[0]) return 0;
     sprintf(path, "%s\\UPDATE.PKG", gAppDir);
     h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return 0;
+    size = GetFileSize(h, NULL);
     ReadFile(h, hdr, sizeof hdr, &got, NULL);
     CloseHandle(h);
-    if (got < sizeof hdr) return 0;
-    v = (unsigned long)hdr[12] | ((unsigned long)hdr[13] << 8) |
-        ((unsigned long)hdr[14] << 16) | ((unsigned long)hdr[15] << 24);
+    if (got != sizeof hdr || size <= 120 || size > AMITY_FT_MAX_SIZE ||
+        memcmp(hdr, "AMITYUP\0", 8) != 0 || ft_read_le32(hdr + 8) != 1 ||
+        ft_read_le32(hdr + 16) != size - 120 || ft_read_le32(hdr + 20) != 1)
+        return 0;
+    v = ft_read_le32(hdr + 12);
+    if (v == 0 || v > 0x7fffffffUL) return 0;
     return (int)v;
 }
 
@@ -1111,10 +1119,18 @@ static void ft_pump(void)
         if (gState.offerToken[0] && !gState.putToken[0]) {
             /* GET завершён: подтверждаем хосту; для обновления читаем версию */
             if (gState.offerKind == AMITY_OFFER_KIND_UPDATE) {
-                gState.updReady = 1;
                 gState.updVersion = ft_pkg_version();
+                gState.updReady = (gState.updVersion > 0);
             }
             ft_send_get_ok();
+            /* Предложение исполнено: токен гасим, иначе карточка «Принять/
+               Отклонить» снова перекрывает результат (для обновления —
+               «Установить», для обычного файла — «Сохранён в INBOX»).  Имя
+               и вид остаются для карточки результата; новое FILE_OFFER
+               просто перезапишет их. */
+            gState.offerToken[0] = 0;
+            if (gState.offerKind == AMITY_OFFER_KIND_UPDATE && !gState.updReady)
+                ft_fail("");
             amity_log("get done", 0);
         } else {
             amity_log("put done", 0);   /* итог придёт FILE_RESULT от хоста */
@@ -1137,7 +1153,11 @@ static void ft_pump(void)
     /* снятая пользователем ошибка: экран молчит, ядро держит ERROR до
        следующего ft_start_*; синхронный сбой старта (gFtFail) показываем,
        пока пользователь его не уберёт */
-    if (gFtDismiss && st == AMITY_FT_STATE_ERROR) st = AMITY_FT_STATE_IDLE;
+    if (gFtDismiss &&
+        (st == AMITY_FT_STATE_ERROR ||
+         (st == AMITY_FT_STATE_DONE && gState.offerKind == AMITY_OFFER_KIND_UPDATE &&
+          !gState.updReady)))
+        st = AMITY_FT_STATE_IDLE;
     if (gFtFail) st = AMITY_FT_STATE_ERROR;
     gState.ftState = st;
 }
@@ -1718,6 +1738,13 @@ int APIENTRY WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow)
     ft_dirs();
     ft_ensure_inbox();
     ft_upd_rollback();
+
+    /* Готовый локальный пакет обновления (скачан ранее; разрыв или
+       перезагрузка до установки): «Установить» доступен без сети.  Целостность
+       тела проверена при передаче; подпись и версию проверит загрузчик по
+       INSTALL.REQ.  Заголовок не читается — пакета нет или он битый. */
+    gState.updVersion = ft_pkg_version();
+    gState.updReady = (gState.updVersion > 0);
 
     refDc = GetDC(NULL);
     amity_init(refDc);

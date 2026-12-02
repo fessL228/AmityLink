@@ -1331,6 +1331,34 @@ static void FilesCard(void)
     Fill(18, 124, 604, 192, C_BAR_BG);
 }
 
+/* Карточка «Обновление готово»: версии и кнопки «Установить»/«Отправить
+   файл».  Используется после скачивания пакета (DONE) и в автономном виде —
+   готовый UPDATE.PKG при запуске или после разрыва.  Раскладка та же, что у
+   прежней карточки результата обновления (filesInstall/filesUpload). */
+static void DrawUpdateReadyCard(AmityState *s)
+{
+    char buf[160];
+    FilesCard();
+    TextClip(24, 130, 592, LS(S_FILES_UPDATE_READY, S_FILES_UPDATE_READY_EN),
+             C_GREEN, fTitle);
+    if (s->updVersion > 0) {
+        sprintf(buf, LS(S_FILES_VERSIONS, S_FILES_VERSIONS_EN),
+                s->clientVersion, s->updVersion);
+        Text(24, 154, buf, C_BLACK, fBold);
+    } else {
+        sprintf(buf, LS(S_FILES_CUR_VER, S_FILES_CUR_VER_EN), s->clientVersion);
+        Text(24, 154, buf, C_BLACK, fBold);
+    }
+    TextClip(24, 178, 592, s->offerName[0] ? s->offerName : "UPDATE.PKG",
+             C_GREY_TXT, fSmall);
+    Panel(196, 330, 120, 30);
+    TextCenter(196, 120, 334, LS(S_FILES_INSTALL, S_FILES_INSTALL_EN), C_BLACK, fBold);
+    if (s->filesOn) {
+        Panel(324, 330, 120, 30);
+        TextCenter(324, 120, 334, LS(S_FILES_UPLOAD, S_FILES_UPLOAD_EN), C_BLACK, fBold);
+    }
+}
+
 /* Страница «Файлы»: одно действие за раз (ядро передачи односеансное).
    Приоритет видов: идёт передача -> ждём разрешения ПК -> входящее
    предложение -> ошибка -> результат -> простой. */
@@ -1352,9 +1380,13 @@ static void DrawFilesPage(AmityState *s, int x, int y, int w, int h)
 
     if (!s->filesOn) {
         /* хост не согласовал FILES|1: передача недоступна */
-        FilesCard();
-        TextClip(24, 160, 592, LS(S_FILES_NO_SUPPORT, S_FILES_NO_SUPPORT_EN),
-                 C_GREY_TXT, fBold);
+        if (s->updReady) {
+            DrawUpdateReadyCard(s);
+        } else {
+            FilesCard();
+            TextClip(24, 160, 592, LS(S_FILES_NO_SUPPORT, S_FILES_NO_SUPPORT_EN),
+                     C_GREY_TXT, fBold);
+        }
         return;
     }
 
@@ -1464,6 +1496,11 @@ static void DrawFilesPage(AmityState *s, int x, int y, int w, int h)
         return;
     }
 
+    if (s->updReady) {
+        DrawUpdateReadyCard(s);
+        return;
+    }
+
     if (s->ftState == AMITY_FT_UI_DONE) {
         FilesCard();
         if (s->putToken[0] && !s->putDone) {
@@ -1474,32 +1511,13 @@ static void DrawFilesPage(AmityState *s, int x, int y, int w, int h)
             TextCenter(232, 176, 334, LS(S_FILES_UPLOAD, S_FILES_UPLOAD_EN), C_BLACK, fBold);
             return;
         }
-        if (s->offerKind == AMITY_OFFER_KIND_UPDATE && s->updReady) {
-            /* пакет обновления скачан и проверен: версии и «Установить» */
-            TextClip(24, 130, 592, LS(S_FILES_UPDATE_READY, S_FILES_UPDATE_READY_EN),
-                     C_GREEN, fTitle);
-            if (s->updVersion > 0) {
-                sprintf(buf, LS(S_FILES_VERSIONS, S_FILES_VERSIONS_EN),
-                        s->clientVersion, s->updVersion);
-                Text(24, 154, buf, C_BLACK, fBold);
-            } else {
-                sprintf(buf, LS(S_FILES_CUR_VER, S_FILES_CUR_VER_EN), s->clientVersion);
-                Text(24, 154, buf, C_BLACK, fBold);
-            }
-            TextClip(24, 178, 592, s->offerName, C_GREY_TXT, fSmall);
-            Panel(196, 330, 120, 30);
-            TextCenter(196, 120, 334, LS(S_FILES_INSTALL, S_FILES_INSTALL_EN), C_BLACK, fBold);
-            Panel(324, 330, 120, 30);
-            TextCenter(324, 120, 334, LS(S_FILES_UPLOAD, S_FILES_UPLOAD_EN), C_BLACK, fBold);
-        } else {
-            /* обычный файл принят и проверен */
-            TextClip(24, 130, 592, LS(S_FILES_GET_OK, S_FILES_GET_OK_EN), C_GREEN, fTitle);
-            TextClip(24, 152, 592, LS(S_FILES_SAVED_INBOX, S_FILES_SAVED_INBOX_EN),
-                     C_BLACK, fBold);
-            TextClip(24, 172, 592, s->ftResultPath, C_GREY_TXT, fSmall);
-            Panel(232, 330, 176, 30);
-            TextCenter(232, 176, 334, LS(S_FILES_UPLOAD, S_FILES_UPLOAD_EN), C_BLACK, fBold);
-        }
+        /* обычный файл принят и проверен */
+        TextClip(24, 130, 592, LS(S_FILES_GET_OK, S_FILES_GET_OK_EN), C_GREEN, fTitle);
+        TextClip(24, 152, 592, LS(S_FILES_SAVED_INBOX, S_FILES_SAVED_INBOX_EN),
+                 C_BLACK, fBold);
+        TextClip(24, 172, 592, s->ftResultPath, C_GREY_TXT, fSmall);
+        Panel(232, 330, 176, 30);
+        TextCenter(232, 176, 334, LS(S_FILES_UPLOAD, S_FILES_UPLOAD_EN), C_BLACK, fBold);
         return;
     }
 
@@ -1986,6 +2004,10 @@ int amity_hit_test(AmityState *s, int x, int y)
         if (s->updRollback && InRect(&l.filesRollback, x, y))
             return AMITY_ACT_FILES_ROLLBACK;
         if (InRect(&l.filesBack, x, y)) return AMITY_ACT_FILES_BACK;
+        if (!s->filesOn) {
+            if (s->updReady && InRect(&l.filesInstall, x, y)) return AMITY_ACT_FILES_INSTALL;
+            return AMITY_ACT_NONE;
+        }
         if (s->ftBusy) {
             if (InRect(&l.filesCancel, x, y)) return AMITY_ACT_FILES_CANCEL;
         } else if (s->putPending) {
@@ -2001,23 +2023,10 @@ int amity_hit_test(AmityState *s, int x, int y)
         } else if (s->offerToken[0]) {
             if (InRect(&l.filesAccept, x, y)) return AMITY_ACT_FILES_ACCEPT;
             if (InRect(&l.filesDecline, x, y)) return AMITY_ACT_FILES_DECLINE;
-        } else if (s->ftState == AMITY_FT_UI_ERROR) {
-            if ((s->offerToken[0] || s->putPath[0]) &&
-                InRect(&l.filesRetry, x, y)) return AMITY_ACT_FILES_RETRY;
-            if (s->offerToken[0]) {
-                if (InRect(&l.filesDecline, x, y)) return AMITY_ACT_FILES_DECLINE;
-            } else if (InRect(&l.filesCancel, x, y)) return AMITY_ACT_FILES_CANCEL;
-        } else if (s->ftState == AMITY_FT_UI_DONE) {
-            if (s->offerKind == AMITY_OFFER_KIND_UPDATE && s->updReady &&
-                !(s->putToken[0] && !s->putDone)) {
-                if (InRect(&l.filesInstall, x, y)) return AMITY_ACT_FILES_INSTALL;
-                /* «Отправить файл» в этом виде нарисована правее «Установить» */
-                if (InRect(&l.filesUpload, x, y) || InRect(&l.filesDecline, x, y))
-                    return AMITY_ACT_FILES_UPLOAD;
-            } else if (InRect(&l.filesUpload, x, y)) {
-                return AMITY_ACT_FILES_UPLOAD;
-            }
-        } else if (s->filesOn) {
+        } else if (s->updReady) {
+            if (InRect(&l.filesInstall, x, y)) return AMITY_ACT_FILES_INSTALL;
+            if (InRect(&l.filesDecline, x, y)) return AMITY_ACT_FILES_UPLOAD;
+        } else {
             if (InRect(&l.filesUpload, x, y)) return AMITY_ACT_FILES_UPLOAD;
         }
     }

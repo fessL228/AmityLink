@@ -161,6 +161,14 @@ public sealed class FileTransferService : IDisposable
             return null;
         }
 
+        // Пакет обновления .AMU распознаётся автоматически (без учёта
+        // регистра): выбор такого файла без флажка «как обновление» всё равно
+        // попадает на планшет как обновление (UPDATE.PKG + «Установить»), а не
+        // как обычный файл в INBOX. Ручной флаг сохраняется и дополняет
+        // классификацию (например, для тестового пакета с другим расширением).
+        var effectiveIsUpdate = isUpdate ||
+            string.Equals(Path.GetExtension(fullPath), ".amu", StringComparison.OrdinalIgnoreCase);
+
         var token = _newToken();
         var entry = new TokenEntry
         {
@@ -170,7 +178,7 @@ public sealed class FileTransferService : IDisposable
             FileName = name,
             Size = size,
             Sha256 = sha,
-            IsUpdate = isUpdate,
+            IsUpdate = effectiveIsUpdate,
             ExpiresUtc = _utcNow().Add(_settings.TokenLifetime),
             State = FileTransferState.Offered,
             SourcePath = fullPath,
@@ -179,9 +187,9 @@ public sealed class FileTransferService : IDisposable
         lock (_gate) _tokens[token] = entry;
         EnsureSweepTimer();
 
-        _log.Add("ФАЙЛЫ", $"предложен файл «{name}» ({size} байт, sha {sha[..8]}) для {ip}" + (isUpdate ? " как обновление" : string.Empty));
+        _log.Add("ФАЙЛЫ", $"предложен файл «{name}» ({size} байт, sha {sha[..8]}) для {ip}" + (effectiveIsUpdate ? " как обновление" : string.Empty));
         RaiseStatus(entry, FileTransferState.Offered, null);
-        return new FileOffer { Token = token, IsUpdate = isUpdate, Size = size, Sha256 = sha, FileName = name };
+        return new FileOffer { Token = token, IsUpdate = effectiveIsUpdate, Size = size, Sha256 = sha, FileName = name };
     }
 
     /// <summary>Отозвать неиспользованное предложение ПК (токен перестаёт действовать).</summary>

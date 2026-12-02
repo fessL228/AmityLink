@@ -834,8 +834,6 @@ static int cmd_file_result(AmityState *s, Cursor *c)
         s->offerKind = AMITY_OFFER_KIND_FILE;
         s->offerSize = 0;
         s->offerSha[0] = 0;
-        s->updReady = 0;
-        s->updVersion = 0;
         sFlags |= AMITY_PF_FT_OFFER_GONE;
         return AMITY_LINE_OK;
     }

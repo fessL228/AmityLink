@@ -490,6 +490,39 @@ public class FileTransferServiceTests
     }
 
     [Fact]
+    public void OfferFile_auto_classifies_amu_as_update()
+    {
+        using var dir = new TempDir();
+        var log = new LogBuffer(200);
+        var service = CreateService(log, dir);
+
+        // .AMU без ручного флага распознаётся как обновление (без учёта регистра).
+        var pkgLower = dir.File("client.amu");
+        File.WriteAllBytes(pkgLower, new byte[64]);
+        var offerLower = service.OfferFile(LoopbackIp, pkgLower);
+        Assert.NotNull(offerLower);
+        Assert.True(offerLower!.IsUpdate);
+
+        var pkgUpper = dir.File("client.AMU");
+        File.WriteAllBytes(pkgUpper, new byte[64]);
+        var offerUpper = service.OfferFile(LoopbackIp, pkgUpper);
+        Assert.NotNull(offerUpper);
+        Assert.True(offerUpper!.IsUpdate);
+
+        // Ручной флаг сохраняется: обычный файл можно предложить как обновление.
+        var bin = dir.File("client.bin");
+        File.WriteAllBytes(bin, new byte[64]);
+        var offerManual = service.OfferFile(LoopbackIp, bin, isUpdate: true);
+        Assert.NotNull(offerManual);
+        Assert.True(offerManual!.IsUpdate);
+
+        // Обычный файл без флага остаётся обычным файлом.
+        var offerPlain = service.OfferFile(LoopbackIp, bin);
+        Assert.NotNull(offerPlain);
+        Assert.False(offerPlain!.IsUpdate);
+    }
+
+    [Fact]
     public async Task HandleFileResult_frees_download_token()
     {
         using var dir = new TempDir();
