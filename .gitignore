@@ -1,0 +1,36 @@
+# Build outputs, IDE state, and local test runs
+[Bb]uild/
+[Bb]in/
+[Oo]bj/
+.vs/
+.opencode/
+%TEMP%/
+__pycache__/
+_ftdir/
+references/
+docs/host-checks-*.md
+*.user
+*.suo
+*.log
+
+# Local settings, signing material, and user data
+settings.json
+tablet/amity.ini
+*.pem
+*.key
+*.pfx
+*.amu
+*.img
+*.zip
+*.exe
+*.dll
+*.obj
+AMITY.STA
+AMITY.PID
+UPDATE.PKG
+INSTALL.REQ
+ROLLBACK.REQ
+INBOX/
+Notes/
+.env
+.env.*

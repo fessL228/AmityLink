@@ -1,0 +1,393 @@
+<Window x:Class="AmityLink.Host.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:AmityLink.Host"
+        Title="AmityLink — хост планшета AMiTY"
+        Height="760" Width="1020" MinHeight="620" MinWidth="900"
+        WindowStartupLocation="CenterScreen"
+        Background="#FFF2F4F7"
+        FontFamily="Segoe UI" FontSize="13">
+
+    <Grid Margin="14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Состояние сервера -->
+        <Border Grid.Row="0" Style="{StaticResource Card}" Padding="14,12">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Row="0" Grid.Column="0" Orientation="Horizontal">
+                    <Ellipse x:Name="StateDot" Width="10" Height="10" Fill="#FFB0B8C4" VerticalAlignment="Center" />
+                    <TextBlock x:Name="ServerStateText" Text="Сервер остановлен" FontWeight="SemiBold"
+                               Margin="8,0,0,0" VerticalAlignment="Center" />
+                    <TextBlock Text="Клиентов:" Foreground="#FF6B7480" Margin="24,0,0,0"
+                               VerticalAlignment="Center" />
+                    <TextBlock x:Name="ClientCountText" Text="0" FontWeight="Bold"
+                               Margin="6,0,0,0" VerticalAlignment="Center" />
+                </StackPanel>
+
+                <Button x:Name="StartStopButton" Grid.Row="0" Grid.Column="1" Content="Запустить сервер"
+                        Style="{StaticResource PrimaryButton}" Click="StartStopButton_Click" />
+
+                <TextBlock x:Name="NetworkSummaryText" Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2"
+                           Style="{StaticResource Hint}" Margin="0,8,0,0" FontSize="12" Text="—" />
+            </Grid>
+        </Border>
+
+        <TabControl Grid.Row="1" Margin="0,12,0,0" Background="Transparent" BorderThickness="0">
+
+            <!-- Время и будильник -->
+            <TabItem Header="Время и будильник">
+                <Grid Margin="14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="1*" />
+                        <ColumnDefinition Width="1*" />
+                    </Grid.ColumnDefinitions>
+
+                    <Border Grid.Column="0" Style="{StaticResource Card}" Margin="0,0,8,0" VerticalAlignment="Top">
+                        <StackPanel>
+                            <TextBlock Text="Часы хоста" Style="{StaticResource SectionTitle}" />
+                            <TextBlock x:Name="ClockText" Text="--:--:--" FontSize="44" FontWeight="Light"
+                                       Margin="0,4,0,0" Foreground="#FF16202C" />
+                            <TextBlock x:Name="DateText" Text="—" Style="{StaticResource Hint}" Margin="0,2,0,0" />
+                            <TextBlock x:Name="TimeZoneText" Text="—" Style="{StaticResource Hint}" Margin="0,12,0,0" />
+
+                            <TextBlock Text="Строки протокола для планшета" Style="{StaticResource SectionTitle}"
+                                       Margin="0,20,0,6" />
+                            <Border Background="#FFF6F8FB" BorderBrush="#FFE1E6ED" BorderThickness="1"
+                                    CornerRadius="4" Padding="10">
+                                <TextBlock x:Name="ProtocolPreviewText" FontFamily="Consolas" FontSize="12"
+                                           TextWrapping="Wrap" Foreground="#FF33414F" Text="—" />
+                            </Border>
+
+                            <TextBlock Style="{StaticResource Hint}" Margin="0,14,0,0"
+                                       Text="Планшет сам считает время по epochSeconds и смещению пояса, поэтому часы не зависают при потере связи." />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Grid.Column="1" Style="{StaticResource Card}" Margin="8,0,0,0" VerticalAlignment="Top">
+                        <StackPanel>
+                            <TextBlock Text="Будильник планшета" Style="{StaticResource SectionTitle}" />
+                            <TextBlock Style="{StaticResource Hint}" Margin="0,4,0,14"
+                                       Text="Время в формате ЧЧ:ММ, например 07:30. При включении датой начала становится сегодняшний день." />
+
+                            <StackPanel Orientation="Horizontal">
+                                <TextBox x:Name="AlarmTimeBox" Width="96" FontSize="20" Text="07:30" />
+                                <CheckBox x:Name="AlarmEnabledCheck" Content="Включён" VerticalAlignment="Center"
+                                          Margin="14,0,0,0" />
+                            </StackPanel>
+
+                            <TextBlock x:Name="AlarmStartText" Style="{StaticResource Hint}" Margin="0,12,0,0" Text="—" />
+
+                            <Button x:Name="ApplyAlarmButton" Content="Применить" Margin="0,16,0,0"
+                                    HorizontalAlignment="Left" Style="{StaticResource PrimaryButton}"
+                                    Click="ApplyAlarm_Click" />
+
+                            <TextBlock Style="{StaticResource Hint}" Margin="0,16,0,0"
+                                       Text="При любом изменении хост рассылает ALARM и TIME всем подключённым клиентам. Звука на хосте нет: звенит планшет, а хост записывает ALARM_ACK в журнал." />
+                        </StackPanel>
+                    </Border>
+                </Grid>
+            </TabItem>
+
+            <!-- Календарь -->
+            <TabItem Header="Календарь">
+                <Grid Margin="14">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <Border Grid.Row="0" Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="Внешний календарь iCalendar (.ics)" Style="{StaticResource SectionTitle}" />
+                            <TextBlock Style="{StaticResource Hint}" Margin="0,4,0,6"
+                                       Text="Необязательно. Это подписка на календарь, а не импорт файла: события обновляются сами при «Обновить» и в фоне. Как получить адрес на компьютере: Google Календарь → «Настройки» → нужный календарь → «Интеграция календаря» → «Секретный адрес в формате iCal». Вставьте по одному адресу на строку (несколько календарей), нажмите «Сохранить», затем «Обновить»." />
+                            <TextBlock Style="{StaticResource Hint}" Margin="0,0,0,8" Foreground="#FF7A5900" TextWrapping="Wrap"
+                                       Text="Внимание: адрес приватный — любой, у кого он есть, сможет читать календарь, не публикуйте его. Хост скачивает файлы по http/https и разбирает VEVENT, повторения и часовые пояса; ключи API не используются; адреса не попадают в журнал." />
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="IcsUrlBox" Grid.Column="0" Height="72" AcceptsReturn="True"
+                                         TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                         VerticalContentAlignment="Top" />
+                                <Button Grid.Column="1" Content="Сохранить" Margin="8,0,0,0"
+                                        Style="{StaticResource SecondaryButton}" Click="SaveIcs_Click" />
+                                <Button Grid.Column="2" Content="Обновить" Margin="8,0,0,0"
+                                        Style="{StaticResource SecondaryButton}" Click="RefreshIcs_Click" />
+                            </Grid>
+                            <TextBlock x:Name="IcsStatusText" Style="{StaticResource Hint}" Margin="0,8,0,0" Text="—" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Grid.Row="1" Style="{StaticResource Card}" Margin="0,10,0,0">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Text="Свои события" Style="{StaticResource SectionTitle}"
+                                       Margin="0,0,0,8" />
+                            <ListView x:Name="CalendarEventsList" Grid.Row="1" ScrollViewer.HorizontalScrollBarVisibility="Disabled" BorderBrush="#FFE1E6ED"
+                                      BorderThickness="1">
+                                <ListView.View>
+                                    <GridView>
+                                        <GridViewColumn Header="Дата" Width="110"
+                                                        DisplayMemberBinding="{Binding DateText}" />
+                                        <GridViewColumn Header="Событие" Width="660"
+                                                        DisplayMemberBinding="{Binding Text}" />
+                                    </GridView>
+                                </ListView.View>
+                            </ListView>
+                        </Grid>
+                    </Border>
+
+                    <Border Grid.Row="2" Style="{StaticResource Card}" Margin="0,10,0,0" Padding="14,10">
+                        <WrapPanel>
+                            <TextBlock Text="Год" VerticalAlignment="Center" Foreground="#FF6B7480" />
+                            <TextBox x:Name="EventYearBox" Width="72" Margin="6,0,14,0" />
+                            <TextBlock Text="Месяц" VerticalAlignment="Center" Foreground="#FF6B7480" />
+                            <TextBox x:Name="EventMonthBox" Width="56" Margin="6,0,14,0" />
+                            <TextBlock Text="День" VerticalAlignment="Center" Foreground="#FF6B7480" />
+                            <TextBox x:Name="EventDayBox" Width="56" Margin="6,0,14,0" />
+                            <TextBlock Text="Событие" VerticalAlignment="Center" Foreground="#FF6B7480" />
+                            <TextBox x:Name="EventTextBox" Width="250" Margin="6,0,14,0" />
+                            <Button Content="Добавить" Style="{StaticResource SecondaryButton}"
+                                    Margin="0,2,8,2" Click="AddEvent_Click" />
+                            <Button Content="Удалить выбранное" Style="{StaticResource SecondaryButton}"
+                                    Margin="0,2" Click="RemoveEvent_Click" />
+                        </WrapPanel>
+                    </Border>
+                </Grid>
+            </TabItem>
+
+            <!-- Макросы -->
+            <TabItem Header="Макросы">
+                <local:MacrosTabControl x:Name="MacrosTab" Margin="14" />
+            </TabItem>
+
+            <!-- Расширения -->
+            <TabItem Header="Расширения">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <Grid Margin="14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+
+                        <!-- Погода -->
+                        <Border Grid.Row="0" Grid.Column="0" Style="{StaticResource Card}">
+                            <StackPanel>
+                                <TextBlock Text="Погода (Open-Meteo)" Style="{StaticResource SectionTitle}" />
+                                <TextBlock Style="{StaticResource Hint}" Margin="0,4,0,8"
+                                           Text="Бесплатный API без ключа. Координаты либо название места (геокодирование). Обновление раз в 15 минут." />
+                                <CheckBox x:Name="WeatherEnabledCheck" Content="Включить погоду" Margin="0,0,0,8" />
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="Широта" VerticalAlignment="Center" Foreground="#FF6B7480" />
+                                    <TextBox x:Name="WeatherLatBox" Grid.Column="1" Margin="6,0,12,0" />
+                                    <TextBlock Grid.Column="2" Text="Долгота" VerticalAlignment="Center" Foreground="#FF6B7480" />
+                                    <TextBox x:Name="WeatherLonBox" Grid.Column="3" Margin="6,0,0,0" />
+                                </Grid>
+                                <TextBlock Text="Место (если без координат)" Margin="0,8,0,0" Foreground="#FF6B7480" />
+                                <TextBox x:Name="WeatherLocationBox" Margin="0,4,0,0" />
+                                <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                    <Button Content="Сохранить и обновить" Style="{StaticResource SecondaryButton}"
+                                            Click="SaveWeather_Click" />
+                                    <Button Content="Обновить" Margin="8,0,0,0"
+                                            Style="{StaticResource SecondaryButton}" Click="RefreshWeather_Click" />
+                                </StackPanel>
+                                <TextBlock x:Name="WeatherStatusText" Style="{StaticResource Hint}" Margin="0,8,0,0" Text="—" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Новости -->
+                        <Border Grid.Row="0" Grid.Column="1" Style="{StaticResource Card}" Margin="14,0,0,0">
+                            <StackPanel>
+                                <TextBlock Text="Новости (RSS)" Style="{StaticResource SectionTitle}" />
+                                <TextBlock Style="{StaticResource Hint}" Margin="0,4,0,8"
+                                           Text="По одному адресу ленты на строку (до 8). RSS 2.0 и Atom. Обновление раз в 15 минут." />
+                                <TextBox x:Name="RssFeedsBox" Height="96" AcceptsReturn="True" TextWrapping="NoWrap"
+                                         VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Top" />
+                                <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                    <Button Content="Сохранить и обновить" Style="{StaticResource SecondaryButton}"
+                                            Click="SaveRss_Click" />
+                                    <Button Content="Обновить" Margin="8,0,0,0"
+                                            Style="{StaticResource SecondaryButton}" Click="RefreshRss_Click" />
+                                </StackPanel>
+                                <TextBlock x:Name="RssStatusText" Style="{StaticResource Hint}" Margin="0,8,0,0" Text="—" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Проигрыватель -->
+                        <Border Grid.Row="1" Grid.Column="0" Style="{StaticResource Card}" Margin="0,14,0,0">
+                            <StackPanel>
+                                <TextBlock Text="Проигрыватель (GSMTC)" Style="{StaticResource SectionTitle}" />
+                                <TextBlock Style="{StaticResource Hint}" Margin="0,4,0,8"
+                                           Text="Текущая сессия Windows Media Transport Controls. Планшет управляет воспроизведением (play/pause, назад/вперёд, перемотка)." />
+                                <TextBlock x:Name="PlaybackStatusText" Style="{StaticResource Hint}" Text="—" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Заметки -->
+                        <Border Grid.Row="1" Grid.Column="1" Style="{StaticResource Card}" Margin="14,14,0,0">
+                            <StackPanel>
+                                <TextBlock Text="Заметки планшета" Style="{StaticResource SectionTitle}" />
+                                <TextBlock Style="{StaticResource Hint}" Margin="0,4,0,8"
+                                           Text="PNG-снимки 320x200 от планшета сохраняются в эту папку. Пусто — «Notes» рядом с EXE; относительный путь — тоже от EXE." />
+                                <TextBox x:Name="NotesDirectoryBox" />
+                                <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                    <Button Content="Сохранить" Style="{StaticResource SecondaryButton}"
+                                            Click="SaveNotes_Click" />
+                                    <Button Content="Открыть папку" Margin="8,0,0,0"
+                                            Style="{StaticResource SecondaryButton}" Click="OpenNotesFolder_Click" />
+                                </StackPanel>
+                                <TextBlock x:Name="NotesStatusText" Style="{StaticResource Hint}" Margin="0,8,0,0" Text="—" />
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Файлы -->
+            <TabItem Header="Файлы">
+                <Grid Margin="14">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <Border Grid.Row="0" Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="Передача файлов" Style="{StaticResource SectionTitle}" />
+                            <TextBlock Style="{StaticResource Hint}" Margin="0,4,0,8"
+                                       Text="Планшет сам открывает отдельное соединение для содержимого; управление идёт по этой сессии (клиент версии 103+). Принятые файлы сохраняются в папку приёма без запуска, при совпадении имени — копия с новым именем." />
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="Планшет" VerticalAlignment="Center" Foreground="#FF6B7480" />
+                                <ComboBox x:Name="FilesDeviceBox" Width="140" Margin="6,0,12,0" />
+                                <Button Content="Отправить файл…" Style="{StaticResource SecondaryButton}"
+                                        Click="SendFile_Click" />
+                                <CheckBox x:Name="SendAsUpdateCheck" Content="Как обновление (.AMU)"
+                                          VerticalAlignment="Center" Margin="10,0,0,0" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                <TextBlock Text="Папка приёма" VerticalAlignment="Center" Foreground="#FF6B7480" />
+                                <TextBox x:Name="FilesDirectoryBox" Width="320" Margin="6,0,10,0" />
+                                <Button Content="Сохранить" Style="{StaticResource SecondaryButton}"
+                                        Click="SaveFilesDirectory_Click" />
+                                <Button Content="Открыть папку" Margin="8,0,0,0"
+                                        Style="{StaticResource SecondaryButton}" Click="OpenFilesFolder_Click" />
+                            </StackPanel>
+                            <TextBlock x:Name="FilesStatusText" Style="{StaticResource Hint}" Margin="0,8,0,0" Text="—" />
+                            <TextBlock x:Name="FilesProgressText" Style="{StaticResource Hint}" Margin="0,4,0,0" Text="" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Grid.Row="1" Style="{StaticResource Card}" Margin="0,10,0,0" Padding="14,10">
+                        <WrapPanel>
+                            <Button Content="Одобрить выбранное" Style="{StaticResource SecondaryButton}"
+                                    Margin="0,2,8,2" Click="ApproveFile_Click" />
+                            <Button Content="Отклонить" Style="{StaticResource SecondaryButton}"
+                                    Margin="0,2,8,2" Click="DeclineFile_Click" />
+                            <Button Content="Отозвать предложение" Style="{StaticResource SecondaryButton}"
+                                    Margin="0,2" Click="RevokeFile_Click" />
+                        </WrapPanel>
+                    </Border>
+
+                    <Border Grid.Row="2" Style="{StaticResource Card}" Margin="0,10,0,0">
+                        <ListView x:Name="FilesList" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                  BorderBrush="#FFE1E6ED" BorderThickness="1">
+                            <ListView.View>
+                                <GridView>
+                                    <GridViewColumn Header="Направление" Width="110"
+                                                    DisplayMemberBinding="{Binding DirectionText}" />
+                                    <GridViewColumn Header="Файл" Width="230"
+                                                    DisplayMemberBinding="{Binding FileName}" />
+                                    <GridViewColumn Header="Размер" Width="90"
+                                                    DisplayMemberBinding="{Binding SizeText}" />
+                                    <GridViewColumn Header="Состояние" Width="110"
+                                                    DisplayMemberBinding="{Binding StateText}" />
+                                    <GridViewColumn Header="Устройство" Width="110"
+                                                    DisplayMemberBinding="{Binding DeviceIp}" />
+                                    <GridViewColumn Header="Пояснение" Width="280"
+                                                    DisplayMemberBinding="{Binding Text}" />
+                                </GridView>
+                            </ListView.View>
+                        </ListView>
+                    </Border>
+                </Grid>
+            </TabItem>
+
+            <!-- Журнал -->
+            <TabItem Header="Журнал">
+                <Grid Margin="14">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,8">
+                        <Button Content="Очистить" Style="{StaticResource SecondaryButton}" Click="ClearLog_Click" />
+                        <CheckBox x:Name="AutoScrollCheck" Content="Прокручивать за журналом" IsChecked="True"
+                                  VerticalAlignment="Center" Margin="14,0,0,0" />
+                        <TextBlock x:Name="LogCountText" VerticalAlignment="Center" Margin="14,0,0,0"
+                                   Foreground="#FF6B7480" Text="записей: 0" />
+                    </StackPanel>
+
+                    <ListView x:Name="LogList" Grid.Row="1" ScrollViewer.HorizontalScrollBarVisibility="Disabled" BorderBrush="#FFE1E6ED" BorderThickness="1"
+                              FontFamily="Consolas" FontSize="12">
+                        <ListView.View>
+                            <GridView>
+                                <GridViewColumn Header="Время" Width="80" DisplayMemberBinding="{Binding TimeText}" />
+                                <GridViewColumn Header="Направление" Width="170"
+                                                DisplayMemberBinding="{Binding Direction}" />
+                                <GridViewColumn Header="Текст" Width="700" DisplayMemberBinding="{Binding Text}" />
+                            </GridView>
+                        </ListView.View>
+                    </ListView>
+                </Grid>
+            </TabItem>
+
+        </TabControl>
+
+        <Grid Grid.Row="2" Margin="2,8,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Grid.Column="0" Style="{StaticResource Hint}" FontSize="12" VerticalAlignment="Center"
+                       Text="Сервер слушает только 0.0.0.0. Для планшета разрешите приложение в брандмауэре Windows: входящие UDP 47890 и TCP 47891." />
+            <TextBlock x:Name="AutoStartStatusText" Grid.Column="1" Style="{StaticResource Hint}" FontSize="12"
+                       VerticalAlignment="Center" Margin="12,0,8,0" Text="выключен" />
+            <CheckBox x:Name="AutoStartCheck" Grid.Column="2" Content="Автозапуск с Windows"
+                      VerticalAlignment="Center" Click="AutoStartCheck_Click"
+                      ToolTip="Запись HKCU\Software\Microsoft\Windows\CurrentVersion\Run — только для текущего пользователя. При автозапуске окно не показывается, хост сворачивается в область уведомлений." />
+        </Grid>
+    </Grid>
+</Window>
