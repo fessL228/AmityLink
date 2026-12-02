@@ -416,6 +416,8 @@ public partial class MainWindow : Window
     private void UpdateFilesView()
     {
         // Список планшетов с поддержкой файлов; сохраняем выбор, если он ещё актуален.
+        // Обновляется по ClientsChanged: и при подключении, и после HELLO, когда версия
+        // клиента уже известна (иначе список остаётся пустым при известном устройстве).
         var devices = _core.FileCapableDeviceIps();
         var selected = FilesDeviceBox.SelectedItem as string;
         FilesDeviceBox.ItemsSource = devices;
@@ -428,7 +430,8 @@ public partial class MainWindow : Window
             FilesDeviceBox.SelectedIndex = 0;
         }
 
-        FilesStatusText.Text = $"Папка приёма: {_core.Files.Settings.ResolveReceiveDirectory()} · передач: {_fileView.Count}";
+        FilesStatusText.Text =
+            $"Планшетов с передачей файлов: {devices.Length} · папка приёма: {_core.Files.Settings.ResolveReceiveDirectory()} · передач: {_fileView.Count}";
     }
 
     private void RefreshFileRows()

@@ -106,6 +106,11 @@ public sealed class HostCore : ISessionHandler
 
     public int TcpPort => Settings.Current.TcpPort;
 
+    /// <summary>
+    /// Набор готовых клиентов изменился (подключение/отключение) или клиент завершил
+    /// HELLO: теперь версия и возможности известны, списки устройств можно обновить.
+    /// Аргумент — число активных соединений (то же, что при подключении: HELLO не меняет счётчик).
+    /// </summary>
     public event Action<int>? ClientsChanged;
 
     public event Action<bool>? StateChanged;
@@ -661,6 +666,11 @@ public sealed class HostCore : ISessionHandler
         }
 
         SendSnapshot(session);
+
+        // Возможности клиента теперь известны (ClientVersion из HELLO): окно хоста
+        // должно обновить списки устройств — планшет появляется в выборе передачи
+        // файлов. Счётчик тот же, что при подключении: число клиентов не меняется.
+        ClientsChanged?.Invoke(Tcp.ClientCount);
     }
 
     private void SendSnapshot(ClientSession session)
